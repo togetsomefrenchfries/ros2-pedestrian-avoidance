@@ -3,7 +3,7 @@
 ## Quick start
 
 This repository contains the complete simulation project. Clone it separately
-from your course workspace. On Ubuntu 24.04 with ROS 2 Jazzy installed under
+from 6911 workspace. On Ubuntu 24.04 with ROS 2 Jazzy installed under
 `/opt/ros/jazzy`, run these commands from a terminal with GitHub access.
 
 ```bash
