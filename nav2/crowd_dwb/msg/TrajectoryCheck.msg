@@ -1,0 +1,10 @@
+std_msgs/Header header
+float64 command_speed_mps
+float64 command_turn_radps
+uint32 nearest_forward_track_id
+float64 nearest_forward_track_distance_m
+float64 inline_time_s
+float64 inline_lateral_distance_m
+float64 minimum_footprint_gap_m
+float64 minimum_gap_time_s
+uint32 collision_rejected_candidates

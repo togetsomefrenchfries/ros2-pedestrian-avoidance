@@ -1,0 +1,15 @@
+/runs/
+/nav2/build/
+/nav2/install/
+/nav2/log/
+__pycache__/
+*.pyc
+/.vscode/
+/.idea/
+/.venv/
+/.env
+/LOCAL_DEPLOYMENT.md
+/SOURCE_SHA256.csv
+/PROJECT_REFERENCE.md
+*.db3
+*.mcap

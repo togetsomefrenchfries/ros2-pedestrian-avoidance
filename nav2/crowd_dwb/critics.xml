@@ -1,0 +1,7 @@
+<library path="predictive_critic">
+  <class name="crowd_dwb::PredictiveCritic"
+         type="crowd_dwb::PredictiveCritic"
+         base_class_type="dwb_core::TrajectoryCritic">
+    <description>Time-aligned obstacle clearance from LiDAR Kalman tracks.</description>
+  </class>
+</library>

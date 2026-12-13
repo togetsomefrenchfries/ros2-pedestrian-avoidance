@@ -1,0 +1,134 @@
+"""Compare odometry on the 12-obstacle route with a scheduled Nav2 start."""
+import argparse
+import csv
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import mkdtemp
+
+import yaml
+
+from evaluation.crossing import background, BAG_TOPICS, ROOT
+from evaluation.aisle_metrics import summarize
+from simulation.world import write_world
+
+
+def configure_controller(target, align, map_boxes=False, local_goal=False):
+    config = yaml.safe_load((ROOT / 'nav2/controller.yaml').read_text())
+    predictive = config['controller_server']['ros__parameters']['Predictive']
+    if local_goal:
+        # DWB searches for the first pose inside prune_distance before
+        # dropping poses beyond forward_prune_distance. Keep them ordered.
+        predictive['prune_distance'] = .65
+        predictive['shorten_transformed_plan'] = True
+        predictive['forward_prune_distance'] = .85
+    if align:
+        predictive['critics'].insert(-1, 'GoalAlign')
+        predictive['GoalAlign.scale'] = 36.0
+        predictive['GoalAlign.forward_point_distance'] = 0.32
+    if map_boxes:
+        # Fixed floor plan only, in metres and radians. No live model poses.
+        predictive['crowd_dwb::PredictiveCritic.map_boxes'] = [
+            6.7, 3.05, .65, .45, .3, 10., -3.1, .55, .50, -.35]
+    target.write_text(yaml.safe_dump(config, sort_keys=False))
+
+
+def record_truth(stream):
+    from gz.msgs10.pose_v_pb2 import Pose_V
+    from gz.transport13 import Node
+
+    # Independent observer. Nothing from this transport node is published to ROS.
+    writer = csv.writer(stream)
+    writer.writerow(['sim_s', 'x_m', 'y_m', 'yaw_rad'])
+    last = -1.
+
+    def sample(msg):
+        nonlocal last
+        stamp = msg.header.stamp
+        t = stamp.sec + 1e-9 * stamp.nsec
+        if t < last + .04:
+            return
+        for pose in msg.pose:
+            if pose.name in ('burger', 'turtlebot3_burger'):
+                q = pose.orientation
+                yaw = math.atan2(2*(q.w*q.z + q.x*q.y), 1-2*(q.y*q.y + q.z*q.z))
+                writer.writerow([t, pose.position.x, pose.position.y, yaw])
+                last = t
+                break
+
+    node = Node()
+    if not node.subscribe(Pose_V, '/world/crowd/dynamic_pose/info', sample):
+        raise RuntimeError('Gazebo pose subscription failed')
+    return node
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--seed', type=int, default=7)
+    parser.add_argument('--domain', type=int, default=87)
+    parser.add_argument('--start', type=float, default=15.3)
+    parser.add_argument('--gui', action='store_true')
+    parser.add_argument('--corrected', action='store_true')
+    parser.add_argument('--align', action='store_true', help='Add DWB GoalAlign for Predictive.')
+    parser.add_argument('--filter-walls', action='store_true', help='Filter map walls in dynamic tracking.')
+    parser.add_argument('--map-boxes', action='store_true', help='Check the known static boxes in DWB.')
+    parser.add_argument('--local-goal', action='store_true', help='Shorten the DWB path lookahead to 0.85 m.')
+    args = parser.parse_args()
+    if (args.filter_walls or args.map_boxes) and not args.corrected:
+        parser.error('Use --corrected with the map options to keep scans registered to the map.')
+    if not 0 < args.start <= 60:
+        parser.error('--start must be in (0, 60] s')
+    runs = ROOT / 'runs'
+    runs.mkdir(exist_ok=True)
+    label = 'imu' if args.corrected else 'wheel'
+    if args.align:
+        label += '-align'
+    if args.filter_walls:
+        label += '-walls'
+    if args.map_boxes:
+        label += '-map'
+    if args.local_goal:
+        label += '-local'
+    folder = Path(mkdtemp(prefix=f'aisle-{label}-', dir=runs))
+    print(folder, flush=True)
+    (folder / 'settings.json').write_text(json.dumps(vars(args), indent=2))
+    os.environ['GZ_PARTITION'] = 'test_' + folder.name
+    env = dict(os.environ, ROS_DOMAIN_ID=str(args.domain))
+    for key in ('ROS_LOG_DIR', 'ROS_HOME', 'GZ_HOMEDIR'):
+        (folder / key).mkdir()
+        env[key] = str(folder / key)
+    write_world(folder / 'arena.sdf', args.seed, 'crowd')
+    configure_controller(folder / 'controller.yaml', args.align, args.map_boxes, args.local_goal)
+    launch = ['ros2', 'launch', str(ROOT / 'simulation/environment.launch.py'),
+              f'controller_file:={folder / "controller.yaml"}',
+              f'run_dir:={folder}', f'gui:={str(args.gui).lower()}', f'seed:={args.seed}']
+    if args.corrected:
+        launch.append('imu_odom:=true')
+    bag = ['ros2', 'bag', 'record', '--use-sim-time', '-s', 'sqlite3',
+           '-o', str(folder / 'bag'), '--topics', *BAG_TOPICS, '/imu', '/crowd/dynamics']
+    if args.corrected:
+        bag.append('/wheel/odom')
+    with (folder / 'truth.csv').open('w', buffering=1) as stream:
+        observer = record_truth(stream)
+        try:
+            with background(bag, env, folder / 'bag.log'), background(launch, env, folder / 'environment.log'):
+                subprocess.run([sys.executable, 'planner.py', '--mode', 'predictive',
+                                '--route', 'aisle', '--start-at', str(args.start),
+                                *(['--filter-walls'] if args.filter_walls else []),
+                                '--output', str(folder / 'trial')], cwd=ROOT, env=env,
+                               timeout=900, check=False)
+        finally:
+            observer.unsubscribe('/world/crowd/dynamic_pose/info')
+    if not (folder / 'trial/result.json').exists():
+        raise SystemExit(f'No planner result. Check {folder / "environment.log"}')
+    summary = summarize(folder)
+    print(json.dumps(summary, indent=2))
+    if summary['outcome'] not in ('goal', 'collision', 'timeout', 'nav2_incomplete'):
+        raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    main()

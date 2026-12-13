@@ -1,0 +1,27 @@
+{
+  "outcome": "nav2_incomplete",
+  "detail": "code 103: ",
+  "start_sim_s": 15.3,
+  "elapsed_s": 4.565999999999999,
+  "odom_distance_m": 0.9293186243433295,
+  "goal_distance_m": 14.518442287107325,
+  "bag_saved": true,
+  "motion": {
+    "mode": "predictive",
+    "state": "nav2_incomplete",
+    "last_sample_s": 4.5,
+    "low_speed_s": 0.1,
+    "sampled_distance_m": 0.9293186243433295,
+    "min_lidar_m": 1.3222284268386328,
+    "peak_moving_tracks": 1
+  },
+  "last_matched_sim_s": 19.8,
+  "position_rmse_m": 0.012009097457136667,
+  "max_position_error_m": 0.01388903849659671,
+  "mean_abs_yaw_error_deg": 0.41739941703795613,
+  "last_true_xy_m": [
+    0.5092762235259823,
+    -0.6777527409336078
+  ],
+  "true_goal_distance_m": 14.506564870565066
+}

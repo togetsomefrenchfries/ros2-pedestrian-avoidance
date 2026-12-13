@@ -1,0 +1,27 @@
+{
+  "outcome": "collision",
+  "detail": "crowd_obstacle_4",
+  "start_sim_s": 15.3,
+  "elapsed_s": 37.69200000000001,
+  "odom_distance_m": 6.698870346028372,
+  "goal_distance_m": 11.20427260051175,
+  "bag_saved": true,
+  "motion": {
+    "mode": "predictive",
+    "state": "collision",
+    "last_sample_s": 37.60000000000001,
+    "low_speed_s": 4.601,
+    "sampled_distance_m": 6.698870346028372,
+    "min_lidar_m": 0.1669005565994251,
+    "peak_moving_tracks": 10
+  },
+  "last_matched_sim_s": 52.900000000000006,
+  "position_rmse_m": 1.1508008393949722,
+  "max_position_error_m": 1.7956378190555586,
+  "mean_abs_yaw_error_deg": 19.348434889211347,
+  "last_true_xy_m": [
+    5.096765654008961,
+    -1.6158454673388378
+  ],
+  "true_goal_distance_m": 10.034191899995536
+}
