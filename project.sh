@@ -36,7 +36,9 @@ for package in ament_cmake rosidl_default_generators pluginlib dwb_core dwb_plug
     [[ -f "/opt/ros/jazzy/share/$package/package.xml" ]] || missing+=("ros-jazzy-${package//_/-}")
 done
 for package in numpy scipy yaml matplotlib; do
-    python3 -c "import $package" 2>/dev/null || missing+=("python3-$package")
+    # Importing Matplotlib creates a cache even for the read-only check.
+    python3 -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('$package') is None)" \
+        || missing+=("python3-$package")
 done
 if (( ${#missing[@]} )); then
     echo 'Missing dependencies. Review before installing on a Jazzy machine:' >&2
