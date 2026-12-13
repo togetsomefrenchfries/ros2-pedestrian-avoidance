@@ -1,50 +1,106 @@
-# 12 个移动障碍物实验记录
+# Aisle experiment with 12 moving obstacles
 
-## 怎样复现
+## Reproduce the trials
 
-在 Ubuntu 终端进入克隆的仓库根目录。启动脚本会检查依赖并在当前目录完成编译。
+Run the following commands one at a time from the repository root in an Ubuntu
+terminal. The launcher checks dependencies and builds the project locally.
 
 ```bash
 bash project.sh baseline --gui
 bash project.sh demo --gui
 ```
 
-两条命令依次跑，各自启动全新的 Gazebo，完成后自动关闭。去掉 `--gui` 即为本次无界面测试。默认种子 7，仿真时间 15.3 秒开始导航，默认 ROS 域 87。每次在 `runs/` 下创建独立目录。实验进程正常退出只代表记录完成，导航成败看 `metrics.json` 的 `outcome`。
+Each command starts a fresh Gazebo world and closes it when the trial ends.
+Omit `--gui` to reproduce the headless runs reported here. The defaults are
+seed 7, a navigation start at 15.3 seconds of simulation time, and ROS domain
+87. Each trial creates a separate directory under `runs/`. A successful process
+exit means the runner recorded the trial. Check `outcome` in `metrics.json` to
+see whether the robot reached the goal.
 
-## 先看原版为什么撞
+## Why the original controller collided
 
-原版运行两次都发生接触。复现 4 号碰撞的那次，起步约 37.69 秒后碰撞，最后一次规划日志中里程计估计机器人位于 (4.26, −3.21) 米。按同一时间插值得到的 Gazebo 位置为 (5.10, −1.62) 米，差约 1.80 米。车身已经进入移动障碍物可以到达的区域。原用户日志没有独立位姿，不能把本次复现的实测坐标当成原用户那一轮的真值。
+Both baseline runs ended in contact. In the second run, the robot hit obstacle
+4 about 37.69 seconds after navigation began. At the last planner sample,
+wheel odometry placed the robot at (4.26, −3.21) m. Interpolating Gazebo poses
+at the same timestamp placed it at (5.10, −1.62) m, about 1.80 m away. The
+robot had drifted into the area swept by the moving obstacles.
 
-## 逐次试验
+These coordinates come from the reproduction run. The earlier incident log
+had no independent pose recording, so the exact position in that incident
+remains unknown.
 
-所有记录都采用 Predictive DWB 和相同的 aisle 参考路点，线速度范围 0 至 0.22 米/秒。除两次原版外，各项逐行累加。用时从收到导航任务起算，碰撞或终止时间不能当作完成时间。
+## Trial results
 
-| 版本 | 结束原因 | 用时（仿真秒） | 日志 |
+All runs used Predictive DWB, the same aisle waypoints, and a forward speed
+range of 0 to 0.22 m/s. After the two baseline runs, each row builds on the
+previous configuration. Elapsed time starts when navigation begins. For
+unsuccessful runs, it measures time to collision or termination.
+
+| Configuration | Outcome | Elapsed time (simulated s) | Record |
 | --- | --- | ---: | --- |
-| 原版 1 | 碰到 6 号，录包中断，独立 CSV 完整 | 58.15 | [指标](docs/examples/aisle-wheel-67ffo07y/metrics.json) |
-| 原版 2 | 碰到 4 号 | 37.69 | [指标](docs/examples/aisle-wheel-kzzk9s3r/metrics.json) |
-| 加 IMU | 掉头往回开，超时 | 170.00 | [指标](docs/examples/aisle-imu-t_dks41f/metrics.json) |
-| 再加 GoalAlign | 碰到低矮箱子 | 59.84 | [指标](docs/examples/aisle-imu-align-2n_a24sn/metrics.json) |
-| 再过滤墙面 | 碰到低矮箱子 | 59.09 | [指标](docs/examples/aisle-imu-align-walls-ae40dc8g/metrics.json) |
-| 再检查已知箱体 | 箱子前停滞，Nav2 判定无进展 | 94.77 | [指标](docs/examples/aisle-imu-align-walls-map-674gcf4s/metrics.json) |
-| 仅缩短前向裁剪 | 路径被裁空，配置失败 | 4.57 | [指标](docs/examples/aisle-imu-align-walls-map-local-0r7emy0t/metrics.json) |
-| 同时调整裁剪距离为 0.65 和 0.85 米 | 到达，无接触记录 | 105.13 | [指标](docs/examples/aisle-imu-align-walls-map-local-k64ltit3/metrics.json) |
+| Baseline 1 | Hit obstacle 6. Bag recording stopped early, but the independent CSV was complete. | 58.15 | [Metrics](docs/examples/aisle-wheel-67ffo07y/metrics.json) |
+| Baseline 2 | Hit obstacle 4 | 37.69 | [Metrics](docs/examples/aisle-wheel-kzzk9s3r/metrics.json) |
+| Add IMU heading correction | Turned around, retraced the route, and timed out | 170.00 | [Metrics](docs/examples/aisle-imu-t_dks41f/metrics.json) |
+| Add GoalAlign | Hit the low block | 59.84 | [Metrics](docs/examples/aisle-imu-align-2n_a24sn/metrics.json) |
+| Filter wall returns | Hit the low block | 59.09 | [Metrics](docs/examples/aisle-imu-align-walls-ae40dc8g/metrics.json) |
+| Check mapped boxes | Stopped before the block. Nav2 reported no progress. | 94.77 | [Metrics](docs/examples/aisle-imu-align-walls-map-674gcf4s/metrics.json) |
+| Shorten only the forward pruning distance | Pruning left an empty path. Nav2 aborted the run. | 4.57 | [Metrics](docs/examples/aisle-imu-align-walls-map-local-0r7emy0t/metrics.json) |
+| Set the pruning distance to 0.65 m and the forward pruning distance to 0.85 m | Reached the goal with no recorded contact | 105.13 | [Metrics](docs/examples/aisle-imu-align-walls-map-local-k64ltit3/metrics.json) |
 
-最后一轮，实际终点离目标约 0.169 米，满足 0.18 米容差。机器人中心到低矮箱体边缘的最近采样距离为 0.314 米。里程计速度低于 0.02 米/秒的时间合计 11.1 秒，包含转向和起停。原版 2 与最终版的录包均通过 SQLite 完整性检查。
+In the final run, the robot finished 0.169 m from the goal, within the 0.18 m
+tolerance. The minimum sampled distance from the robot's center to the edge of
+the low block was 0.314 m. Odometry reported speeds below 0.02 m/s for a total
+of 11.1 seconds, including turns, starts, and stops. The ROS bags for baseline
+2 and the final run both passed SQLite integrity checks.
 
-![灰虚线为原版估计，红线为原版实际，绿线为最终版实际，浅灰线为障碍物移动范围](docs/examples/aisle-imu-align-walls-map-local-k64ltit3/comparison.png)
+![The dashed gray line shows the baseline odometry estimate. Red and green show the actual baseline and final paths. Pale gray lines show the obstacle sweeps.](docs/examples/aisle-imu-align-walls-map-local-k64ltit3/comparison.png)
 
-## 对照代码看算法
+## Matched comparisons
 
-原版 2 和最后一轮都取起步后前 37.6 秒，按每个规划记录时刻对齐 Gazebo 位姿。两次的位置均方根误差分别为 1.149 米和 0.013 米，平均绝对航向误差分别为 19.35° 和 0.12°。同一时刻新版的位置是 (5.36, −3.03) 米。此处的误差包含消息延迟，反映仿真中的表现。
+We compared the first 37.6 seconds of baseline 2 and the final run by
+interpolating Gazebo poses at each planner timestamp. Position root mean
+square error fell from 1.149 m to 0.013 m. Mean absolute heading error fell
+from 19.35° to 0.12°. At 37.6 seconds, the robot in the final run was at
+(5.36, −3.03) m. These simulation measurements include message latency.
 
-同样统计到仿真时间 52.9 秒，只计有当帧观测、预测步长为零、被标为移动、与南墙相距不足 7 厘米的记录。加 GoalAlign 后有 142 条，再加墙面过滤后为 0 条。一个目标可以被连续记录多次，两组都在后续碰到了箱子。
+We also counted moving tracks observed within 7 cm of the south wall through
+simulation time 52.9 s. We counted only zero-horizon records with a detection
+in the current scan. The GoalAlign run had 142 such records, and the run with
+wall filtering had none. A single object can appear in multiple records. Both
+runs later ended in contact with the low block.
 
-1. [航向修正](dynamic_avoidance/heading_odom.py) 将 IMU 与轮式里程计按时间配对。[位移计算](dynamic_avoidance/wheel_travel.py) 取轮子测得的有符号路程，沿 IMU 给出的车头方向累加。导航和激光跟踪使用相同的坐标变换。Gazebo 位姿只用于事后核对。仿真 IMU 提供绝对姿态，实车效果需要重新验证。
-2. [实验启动器](evaluation/aisle.py) 复制 DWB 配置后加入 Nav2 自带的 GoalAlign，惩罚偏离局部目标的朝向。车子仍然不能直接倒车，但可以转身后往回开。局部路径裁剪参数决定 DWB 能看到哪一段参考路，行人预测仍为两秒。
-3. [墙面过滤](dynamic_avoidance/tracking.py) 仅当整簇点都贴近同一已知墙面时才从动态跟踪中去除，原始激光仍送给代价地图。这个启发式可能漏掉紧贴墙面的物体。
-4. [预测评分](nav2/crowd_dwb/src/predictive_critic.cpp) 对每条候选轨迹采样，用[旋转矩形距离](nav2/crowd_dwb/src/prediction.hpp)检查已知静态箱体。扣除机器人半径后，间距不足 16 厘米开始加代价，低于 4 厘米则拒绝前进。静态地图和仿真场景尺寸用单元测试核对。
+## Implementation
 
-## 怎样解读
+1. [Heading correction](dynamic_avoidance/heading_odom.py) pairs IMU and wheel
+   odometry measurements by timestamp. The [wheel travel integrator](dynamic_avoidance/wheel_travel.py)
+   accumulates signed wheel displacement along the IMU heading. Navigation and
+   LiDAR tracking share the same transforms. Gazebo poses are reserved for
+   offline evaluation. The simulated IMU supplies absolute orientation, so
+   performance on physical hardware requires separate validation.
+2. The [experiment runner](evaluation/aisle.py) copies the DWB configuration
+   and adds Nav2's GoalAlign critic to penalize headings that point away from
+   the local goal. The robot can turn around and drive forward along its
+   previous route even though reverse commands are disabled. Path pruning
+   controls how much of the reference path DWB sees. The pedestrian prediction
+   horizon remains two seconds.
+3. [Wall filtering](dynamic_avoidance/tracking.py) excludes a cluster from
+   dynamic tracking only when every point is close to the same known wall.
+   The costmap still receives the raw scan. The tracker may miss objects
+   immediately alongside a wall.
+4. The [predictive critic](nav2/crowd_dwb/src/predictive_critic.cpp) samples
+   each candidate trajectory and computes the [distance to each rotated box](nav2/crowd_dwb/src/prediction.hpp).
+   After subtracting the robot radius, the critic penalizes gaps below 16 cm
+   and rejects forward trajectories with gaps below 4 cm. A unit test checks
+   the mapped box dimensions against the simulation world.
 
-固定种子和启动时间仍可能出现不同结果。每种修改只跑一次，不能估算碰撞率，也不能据此判断协方差预测有没有改善等待时间。建议把定位、局部规划和地图配置在各组固定下来，再对比 reactive、fixed、predictive，使用多个种子和启动时刻。把到达率、碰撞率、低速时长和真实最近行人间距分开统计。当前最近激光回波也可能来自墙或箱子。
+## Limitations and next steps
+
+Results can vary even with the same seed and start time. We ran each modified
+configuration once. These trials cannot establish collision rates or show
+whether covariance-aware prediction reduces waiting.
+
+For the next comparison, keep localization, local planning, and map settings
+consistent across the reactive, fixed, and predictive controllers. Vary the
+seed and start time. Report goal completion, collisions, time at low speed,
+and minimum ground-truth pedestrian clearance separately. The closest LiDAR
+return can come from a wall or box.

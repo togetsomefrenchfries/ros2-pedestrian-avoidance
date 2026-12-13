@@ -1,6 +1,6 @@
 # Dynamic obstacle avoidance with Nav2 DWB
 
-## Quick start · 组员快速运行
+## Quick start
 
 This repository contains the complete simulation project. Clone it separately
 from your course workspace. On Ubuntu 24.04 with ROS 2 Jazzy installed under
@@ -14,9 +14,11 @@ bash project.sh check
 bash project.sh demo --gui
 ```
 
-只需要这个仓库。无需修改课程代码、创建额外工作区、编辑 `.bashrc` 或手动 source。
-第一次启动会在本目录编译。没有桌面时去掉 `--gui`。默认等待仿真时间达到
-15.3 秒才开始移动。看 [中文实验记录](AISLE_EXPERIMENT.md) 了解各版本差异。
+The first run builds the project inside this directory and loads the ROS
+environment automatically. You can leave your course workspace and `.bashrc`
+unchanged. Omit `--gui` to run without a display. The robot starts moving at
+15.3 seconds of simulation time by default. See the [aisle experiment report](AISLE_EXPERIMENT.md)
+for a comparison of the controller configurations.
 
 | Command from the repository root | Purpose |
 | --- | --- |
@@ -78,7 +80,7 @@ Use `--mode reactive` for ordinary DWB with the LiDAR obstacle costmap. Both con
 
 ## Reproduce the 12-obstacle aisle experiment
 
-See [the Chinese experiment log](AISLE_EXPERIMENT.md) for the runs and failure analysis.
+See the [aisle experiment report](AISLE_EXPERIMENT.md) for trial results and failure analysis.
 
 The following commands run one fresh Gazebo world each, with seed 7, a scheduled
 15.3 s simulation start, the existing aisle path and the Predictive controller.
