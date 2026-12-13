@@ -33,7 +33,8 @@ from .routes import reference_path
 from .staging import CrossingStages, Stage
 from .tracking import Tracker, on_arena_wall, segment_scan
 
-CONTROLLERS = {'reactive': 'Reactive', 'fixed': 'FixedPredictive', 'predictive': 'Predictive'}
+CONTROLLERS = {'reactive': 'Reactive', 'fixed': 'FixedPredictive', 'predictive': 'Predictive',
+               'layered': 'Layered'}
 
 
 def yaw(q):
@@ -50,9 +51,12 @@ class Trial(Node):
         self.filter_walls = False
         self.time_limit = 40. if route == 'crossing' else 170.
         self.adaptive_clustering = clustering == 'adaptive'
-        self.tracker = Tracker()
+        # Layered: IMM tracks on circle-fit centres (layer 1); paused movers
+        # stay in the critic as 'stationary' tracks.
+        self.tracker = Tracker(model='imm' if mode == 'layered' else 'cv')
         self.staging = CrossingStages() if mode == 'predictive' and route == 'direct' else None
-        self.retain_stopped = retain_stopped or self.staging is not None
+        self.retain_stopped = retain_stopped or self.staging is not None or mode == 'layered'
+        self.supervisor = ''
         self.stage = Stage()
         self.buffer = Buffer(cache_time=Duration(seconds=4), node=self)
         self.listener = TransformListener(self.buffer, self)
@@ -72,6 +76,7 @@ class Trial(Node):
             (TrajectoryCheck, '/crowd/dynamics', self.receive_dynamics, 5),
             (Clock, '/clock', self.receive_clock, qos_profile_sensor_data),
             (String, RESET_TOPIC, self.receive_collision, 10),
+            (String, '/crowd/supervisor', self.receive_supervisor, 10),
         ]:
             self.create_subscription(type_, topic, callback, qos)
 
@@ -95,11 +100,13 @@ class Trial(Node):
                            'active_track_id', 'next_track_id', 'staging_gap_m',
                            'staging_limit_x_m', 'staging_reason', 'goal_distance_m',
                            'crossing_speed_mps', 'crossing_speed_checks',
-                           'previous_track_id', 'previous_dx_m', 'previous_dy_m'])
+                           'previous_track_id', 'previous_dx_m', 'previous_dy_m',
+                           'supervisor'])
         self.track_csv.writerow(['scan_s', 'track_id', 'moving', 'lead_s', 'x_m', 'y_m',
                                  'vx_mps', 'vy_mps', 'variance_x_m2', 'covariance_xy_m2',
                                  'variance_y_m2', 'last_seen_s', 'observed_in_scan',
-                                 'variance_vx_m2', 'covariance_vxvy_m2', 'variance_vy_m2'])
+                                 'variance_vx_m2', 'covariance_vxvy_m2', 'variance_vy_m2',
+                                 'process_noise', 'p_stationary', 'p_uniform', 'p_maneuver'])
         self.create_timer(0.1, self.tick)
 
     def receive_scan(self, message):
@@ -130,6 +137,9 @@ class Trial(Node):
         if self.last_clock is not None and stamp < self.last_clock - 500_000_000:
             self.finish('environment_reset')
         self.last_clock = stamp
+
+    def receive_supervisor(self, message):
+        self.supervisor = message.data
 
     def receive_collision(self, message):
         self.finish('collision', message.data)
@@ -175,7 +185,8 @@ class Trial(Node):
         observations = groups
         if self.filter_walls:
             observations = [group for group in groups if not on_arena_wall(group)]
-        if self.tracker.update(observations, stamp.nanoseconds * 1e-9) is None:
+        sensor = np.array([transform.translation.x, transform.translation.y])
+        if self.tracker.update(observations, stamp.nanoseconds * 1e-9, sensor) is None:
             return
         self.raw = np.concatenate(groups) if groups else np.empty((0, 2))
         batch = TrackArray()
@@ -184,12 +195,14 @@ class Trial(Node):
         for track in self.tracker.tracks:
             if track.hits < 3:
                 continue
+            modes = getattr(track, 'mode_probability', (math.nan,) * 3)
             for lead in (0., 0.5, 1., 1.5, 2., 3., 4.):
                 state, cov = track.forecast(lead)
                 self.track_csv.writerow([self.tracker.stamp, track.identifier, int(track.moving),
                                          lead, *state, cov[0, 0], cov[0, 1], cov[1, 1],
                                          track.last_seen, int(track.last_seen == self.tracker.stamp),
-                                         cov[2, 2], cov[2, 3], cov[3, 3]])
+                                         cov[2, 2], cov[2, 3], cov[3, 3],
+                                         track.process_noise, *modes])
             if track.include_in_prediction(self.retain_stopped):
                 item = TrackMsg()
                 item.id = track.identifier
@@ -197,6 +210,9 @@ class Trial(Node):
                 item.radius = float(track.radius)
                 item.seconds_since_seen = self.tracker.stamp - track.last_seen
                 item.covariance = track.covariance.ravel().tolist()
+                item.process_noise = float(track.process_noise)
+                if hasattr(track, 'mode_probability'):
+                    item.mode_probability = [float(p) for p in track.mode_probability]
                 batch.tracks.append(item)
         if self.staging is not None and self.odom is not None:
             previous_speed = self.stage.crossing_speed_mps
@@ -265,8 +281,9 @@ class Trial(Node):
             path = reference_path(position, self.route, stamp.to_msg())
             self.route_pub.publish(path)
             controller = 'StagedPredictive' if self.staging is not None else CONTROLLERS[self.mode]
+            progress = 'patient_progress_checker' if self.mode == 'layered' else 'progress_checker'
             goal = FollowPath.Goal(path=path, controller_id=controller,
-                                   goal_checker_id='goal_checker', progress_checker_id='progress_checker')
+                                   goal_checker_id='goal_checker', progress_checker_id=progress)
             self.follow_path.send_goal_async(goal).add_done_callback(self.goal_response)
             self.get_logger().info(f'Following {self.route} path with Nav2 {controller}')
 
@@ -289,7 +306,8 @@ class Trial(Node):
                          self.stage.next_id, self.stage.gap_m, self.stage.limit_x, self.stage.reason,
                          math.hypot(self.goal_x - position[0], position[1]),
                          self.stage.crossing_speed_mps, self.stage.speed_checks,
-                         self.stage.previous_id, self.stage.previous_dx_m, self.stage.previous_dy_m]
+                         self.stage.previous_id, self.stage.previous_dx_m, self.stage.previous_dy_m,
+                         self.supervisor]
         self.csv.writerow(self.last_row)
         if elapsed >= self.time_limit:
             self.finish('timeout')
@@ -298,7 +316,7 @@ class Trial(Node):
 def main():
     parser = argparse.ArgumentParser(description='Send a path to Nav2 and log sensor evidence.')
     parser.add_argument('--mode', choices=CONTROLLERS, default='predictive')
-    parser.add_argument('--route', choices=['aisle', 'direct', 'crossing'], default='aisle')
+    parser.add_argument('--route', choices=['aisle', 'direct', 'straight', 'crossing'], default='aisle')
     parser.add_argument('--start-at', type=float,
                         help='Scheduled simulation time for an aisle or direct trial.')
     parser.add_argument('--filter-walls', action='store_true', help='Exclude mapped walls from aisle tracking.')
@@ -307,7 +325,7 @@ def main():
                         help='Keep previously moving tracks in the critic during stops.')
     parser.add_argument('--output', type=Path, help='Use an existing experiment output path under runs.')
     args = parser.parse_args()
-    if args.filter_walls and args.route != 'aisle':
+    if args.filter_walls and args.route not in ('aisle', 'straight'):
         parser.error('--filter-walls uses the aisle map')
     if args.start_at is not None and (args.route == 'crossing' or not 0 < args.start_at <= 60):
         parser.error('--start-at requires aisle or direct and a time in (0, 60] s')

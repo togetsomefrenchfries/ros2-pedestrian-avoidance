@@ -7,7 +7,7 @@ from launch import LaunchDescription
 from launch.actions import (AppendEnvironmentVariable, DeclareLaunchArgument,
                             EmitEvent, ExecuteProcess, GroupAction, IncludeLaunchDescription,
                             OpaqueFunction, RegisterEventHandler, SetEnvironmentVariable)
-from launch.conditions import IfCondition
+from launch.conditions import IfCondition, UnlessCondition
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
@@ -31,7 +31,8 @@ def generate_launch_description():
 
     def contact_bridge(context):
         spec = LaunchConfiguration('crowd_spec').perform(context)
-        count = 1 if fixture.perform(context) == 'crossing' else load_spec(spec).count
+        count = (1 if fixture.perform(context) == 'crossing' else
+                 0 if spec == 'mixed6' else load_spec(spec).count)
         return [Node(package='ros_gz_bridge', executable='parameter_bridge',
                      arguments=[f'{topic(i)}@std_msgs/msg/Float64]gz.msgs.Double'
                                 for i in range(count)]
@@ -40,8 +41,19 @@ def generate_launch_description():
         cmd=['python3', '-m', 'simulation.reset_monitor', '--reset-file',
              [LaunchConfiguration('run_dir'), '/collision.txt']],
         cwd=str(root), output='screen')
+    obstacle_motion = ExecuteProcess(
+        cmd=['python3', '-m', 'simulation.scenario',
+             '--seed', seed, '--fixture', fixture, '--crossing-case', crossing_case,
+             '--spec', LaunchConfiguration('crowd_spec')],
+        cwd=str(root), output='screen')
+    mixed_referee = ExecuteProcess(
+        cmd=['python3', '-m', 'evaluation.mixed_truth', '--output', LaunchConfiguration('run_dir')],
+        cwd=str(root), output='screen',
+        condition=IfCondition(EqualsSubstitution(LaunchConfiguration('crowd_spec'), 'mixed6')))
     return LaunchDescription([
         DeclareLaunchArgument('gui', default_value='true'),
+        DeclareLaunchArgument('supervisor', default_value='false', choices=['false', 'true'],
+                              description='Route Nav2 commands through the layer-3 safety supervisor.'),
         DeclareLaunchArgument('imu_odom', default_value='false', choices=['false', 'true']),
         DeclareLaunchArgument('use_ekf', default_value='false', choices=['false', 'true']),
         DeclareLaunchArgument('ekf_model', default_value='fixed', choices=['fixed', 'growing', 'gyro']),
@@ -93,13 +105,25 @@ def generate_launch_description():
         RegisterEventHandler(OnProcessExit(target_action=reset_monitor,
             on_exit=[EmitEvent(event=Shutdown(reason='landmark reset monitor exited'))])),
         reset_monitor,
+        RegisterEventHandler(OnProcessExit(target_action=mixed_referee,
+            on_exit=[EmitEvent(event=Shutdown(reason='mixed collision referee exited'))])),
+        mixed_referee,
         Node(package='nav2_controller', executable='controller_server', output='screen',
-             parameters=[LaunchConfiguration('controller_file')]),
+             parameters=[LaunchConfiguration('controller_file')],
+             condition=UnlessCondition(LaunchConfiguration('supervisor'))),
+        # With the supervisor, Nav2 publishes on /cmd_vel_nav and the
+        # supervisor alone publishes the robot's /cmd_vel.
+        Node(package='nav2_controller', executable='controller_server', output='screen',
+             parameters=[LaunchConfiguration('controller_file')],
+             remappings=[('cmd_vel', '/cmd_vel_nav')],
+             condition=IfCondition(LaunchConfiguration('supervisor'))),
+        ExecuteProcess(cmd=['python3', '-m', 'dynamic_avoidance.supervisor'],
+                       cwd=str(root), output='screen',
+                       condition=IfCondition(LaunchConfiguration('supervisor'))),
         Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
              name='lifecycle_manager_controller', output='screen',
              parameters=[LaunchConfiguration('controller_file')]),
-        ExecuteProcess(cmd=['python3', '-m', 'simulation.scenario',
-                            '--seed', seed, '--fixture', fixture, '--crossing-case', crossing_case,
-                            '--spec', LaunchConfiguration('crowd_spec')],
-                       cwd=str(root), output='screen'),
+        RegisterEventHandler(OnProcessExit(target_action=obstacle_motion,
+            on_exit=[EmitEvent(event=Shutdown(reason='obstacle motion process exited'))])),
+        obstacle_motion,
     ])

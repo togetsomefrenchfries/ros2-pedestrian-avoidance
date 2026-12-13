@@ -16,6 +16,21 @@ MOTION_CONFIRM_SCANS = 2
 MOTION_CLEAR_SCANS = 4
 MOTION_DIRECTION_AGREEMENT = 0.75
 SWEEP_HISTORY_S = 3.0
+POSITION_NOISE_VARIANCE = 0.04**2
+WHITE_ACCELERATION = 0.10  # m²/s³, constant-velocity tracks
+# 99% chi-square gate for a two-dimensional position innovation.
+ASSOCIATION_GATE_D2 = 9.210340371976184
+
+
+def association_costs(tracks, positions):
+    """Squared Mahalanobis innovations, using the same R as the KF update."""
+    costs = np.empty((len(tracks), len(positions)))
+    for row, track in enumerate(tracks):
+        innovation = positions - track.state[:2]
+        covariance = track.covariance[:2, :2] + np.eye(2) * POSITION_NOISE_VARIANCE
+        costs[row] = np.einsum('ij,ji->i', innovation,
+                               np.linalg.solve(covariance, innovation.T))
+    return costs
 
 
 def breakpoint_limit(first_range, second_range, increment, adaptive):
@@ -62,7 +77,7 @@ def transition(dt):
 def process_covariance(dt):
     # Continuous white acceleration with spectral density 0.10 m²/s³.
     eye = np.eye(2)
-    return 0.10 * np.block([[dt**3 / 3 * eye, dt**2 / 2 * eye],
+    return WHITE_ACCELERATION * np.block([[dt**3 / 3 * eye, dt**2 / 2 * eye],
                             [dt**2 / 2 * eye, dt * eye]])
 
 
@@ -85,12 +100,19 @@ class Track:
         """Keep confirmed movers eligible through stops, until normal track expiry."""
         return self.moving or (retain_stopped and self.has_moved)
 
+    def predict(self, dt):
+        self.state, self.covariance = self.forecast(dt)
+
+    @property
+    def process_noise(self):
+        return WHITE_ACCELERATION
+
     def forecast(self, dt):
         matrix = transition(dt)
         return matrix @ self.state, matrix @ self.covariance @ matrix.T + process_covariance(dt)
 
     def correct(self, position, radius, stamp):
-        noise = np.eye(2) * 0.04**2
+        noise = np.eye(2) * POSITION_NOISE_VARIANCE
         gain = np.linalg.solve(self.covariance[:2, :2] + noise, self.covariance[:2, :]).T
         self.state += gain @ (position - self.state[:2])
         residual = np.eye(4)
@@ -129,12 +151,33 @@ class Track:
 
 
 class Tracker:
-    def __init__(self):
+    def __init__(self, model='cv'):
+        """model 'cv': one constant-velocity filter on the cluster mean (default).
+        model 'imm': three-mode IMM on circle-fit centres (dynamic_avoidance.imm)."""
+        if model not in ('cv', 'imm'):
+            raise ValueError(f'unknown track model {model}')
+        self.model = model
         self.tracks = []
         self.stamp = None
         self.next_identifier = 1
 
-    def update(self, groups, stamp):
+    def measure(self, points, sensor):
+        if self.model == 'imm' and sensor is not None:
+            from .imm import circle_center
+            return circle_center(points, sensor)
+        diameter = np.linalg.norm(np.ptp(points, axis=0))
+        return points.mean(axis=0), max(0.16, diameter / 2)
+
+    def new_track(self, position, radius, stamp):
+        if self.model == 'imm':
+            from .imm import ImmTrack
+            track = ImmTrack(np.r_[position, 0., 0.], stamp, radius, self.next_identifier)
+        else:
+            track = Track(np.r_[position, 0., 0.], stamp, radius, self.next_identifier)
+        self.next_identifier += 1
+        return track
+
+    def update(self, groups, stamp, sensor=None):
         if self.stamp is not None and stamp <= self.stamp:
             return None
         dt = 0 if self.stamp is None else stamp - self.stamp
@@ -143,29 +186,25 @@ class Tracker:
                        if stamp - track.last_seen <= (MOVING_TRACK_LIFETIME if track.moving
                                                       else TENTATIVE_TRACK_LIFETIME)]
         for track in self.tracks:
-            track.state, track.covariance = track.forecast(dt)
+            track.predict(dt)
         measurements = []
         for index, points in enumerate(groups):
             diameter = np.linalg.norm(np.ptp(points, axis=0))
             if len(points) >= 3 and 0.05 < diameter < 0.74:
-                measurements.append((index, points.mean(axis=0), max(0.16, diameter / 2)))
+                measurements.append((index, *self.measure(points, sensor)))
         associations = {}
         used = set()
         if self.tracks and measurements:
-            distances = np.linalg.norm(
-                np.array([track.state[:2] for track in self.tracks])[:, None, :]
-                - np.array([item[1] for item in measurements])[None, :, :], axis=2)
-            # A new track lacks a velocity estimate. Allow the displacement of
-            # a 2 m/s obstacle between scans, with room for centroid variation.
-            gates = np.array([
-                max(0.32, 2.0 * min(stamp - track.last_seen, 0.22) + 0.08)
-                if track.hits < 3 else min(0.48, 0.32 + 0.20 * max(0., stamp - track.last_seen - 0.22))
-                for track in self.tracks
-            ])
-            admissible = distances < gates[:, None]
-            rows, columns = linear_sum_assignment(np.where(admissible, distances, 1e3))
+            distances = association_costs(self.tracks, np.array([item[1] for item in measurements]))
+            admissible = distances <= ASSOCIATION_GATE_D2
+            # Each track can choose its own unmatched column. A penalty larger
+            # than all valid costs combined prioritizes match count, then d².
+            unmatched = (len(self.tracks) + 1) * ASSOCIATION_GATE_D2
+            costs = np.full((len(self.tracks), len(measurements) + len(self.tracks)), unmatched)
+            costs[:, :len(measurements)] = np.where(admissible, distances, 2 * unmatched)
+            rows, columns = linear_sum_assignment(costs)
             for row, col in zip(rows, columns):
-                if not admissible[row, col]:
+                if col >= len(measurements) or not admissible[row, col]:
                     continue
                 group, position, radius = measurements[col]
                 track = self.tracks[row]
@@ -174,8 +213,7 @@ class Tracker:
                 used.add(col)
         for col, (group, position, radius) in enumerate(measurements):
             if col not in used:
-                track = Track(np.r_[position, 0., 0.], stamp, radius, self.next_identifier)
-                self.next_identifier += 1
+                track = self.new_track(position, radius, stamp)
                 self.tracks.append(track)
                 associations[group] = track
         return associations

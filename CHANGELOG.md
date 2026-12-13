@@ -27,9 +27,89 @@ report such as [EKF_COMPARISON.md](EKF_COMPARISON.md). Link to it from the entry
 
 Everything below is new since `b118a3d` (Fix README instructions for cloning
 repository). Eric's direct-route launcher is commit `c4fcf69` on GitHub `main`. The
-local work is commit `5d96e75` plus the merge of `c4fcf69` into it, and neither is on
-GitHub yet. Default behaviour of existing commands is unchanged unless an entry says
+local work is commit `5d96e75` plus the merge of `c4fcf69` into it (`16801d7`), and both
+are on GitHub `main`. Default behaviour of existing commands is unchanged unless an entry says
 otherwise.
+
+### 2026-12-13 — Replay viewer reads mixed6 runs (Claude Code, side session)
+- **What:** `evaluation.replay` now draws `mixed6` runs. It reads obstacle poses from
+  `obstacle_truth.csv` when there is no `obstacles.csv`, and shows each belt cylinder only
+  between its first and last recorded pose, since belts are spawned and removed. Lanes are
+  drawn along the paths the obstacles actually took (the arc lane is curved), instead of
+  the twelve tilted `crowd12` lanes. Obstacle names with a non-numeric suffix (`shm1`,
+  `arc`, `stop_go`) no longer stop the page. The page title and index name the scenario,
+  and `mixed6` runs are labelled by start offset rather than seed.
+- **Files:** `evaluation/replay.py`, `README.md`.
+- **Usage:** `python3 -m evaluation.replay runs/mixed-sweep`.
+- **Notes:** Pages for crowd and aisle runs are unchanged. Obstacles outside their
+  lifetime are stored as `null` in the page data and skipped when drawing and in the
+  clearance trace. Lanes are now stored as polylines; two-point `crowd` lanes draw as before.
+  README has a new section, [Layered avoidance on the mixed-motion route](README.md#layered-avoidance-on-the-mixed-motion-route),
+  with the paired `mixed6` results so far.
+
+### 2026-12-13 — Layered avoidance: IMM tracks, path-soft DWB, safety supervisor (Claude Code, main session)
+- **What:** A new `layered` controller option in three layers, for the `mixed6` straight route.
+  1. **Prediction.** LiDAR clusters are fitted with a circle of the pedestrian prior radius
+     (0.19 m), not averaged. The mean of the returns sits about 0.4 r in front of the true
+     centre. Tracks run a three-mode IMM: stationary, uniform (q 0.01 m²/s³) and maneuver
+     (q 0.30 m²/s³). Each track publishes its probability-weighted process noise and mode
+     probabilities, so the forecast covariance grows faster for obstacles that are not
+     moving steadily.
+  2. **Planner.** A `Layered` DWB controller. The reference path is a soft preference
+     (PathDist 8, PathAlign 6, against 26/18 in Predictive), GoalDist is 24, and reversing
+     down to −0.10 m/s is allowed with a cost. The predictive critic adds a hard
+     bounded-acceleration check (0.4 m/s², first 1 s) that holds for any motion pattern,
+     clips forecasts to the floor, and uses each track's own process noise.
+     `patient_progress_checker` allows 75 s without progress.
+  3. **Supervisor.** `dynamic_avoidance.supervisor` sits between Nav2 (`/cmd_vel_nav`) and
+     the robot (`/cmd_vel`). If the planner's command, stopping included, is forecast to
+     touch an obstacle within 1.5 s, it switches to whichever of stop, forward or reverse
+     (straight or turning) keeps the largest forecast gap over 2 s, walls included. It
+     holds that choice for at least 0.6 s.
+- **Files:** `dynamic_avoidance/imm.py` (new), `dynamic_avoidance/supervisor.py` (new),
+  `dynamic_avoidance/tracking.py`, `dynamic_avoidance/trial.py`, `nav2/crowd_dwb/msg/Track.msg`,
+  `nav2/crowd_dwb/src/prediction.hpp`, `nav2/crowd_dwb/src/predictive_critic.cpp`,
+  `nav2/controller.yaml`, `simulation/environment.launch.py`, `evaluation/aisle.py` (changed);
+  `evaluation/mixed_report.py` (new); `tests/test_imm.py`, `tests/test_supervisor.py` (new),
+  `tests/test_heading_odom.py`, `nav2/crowd_dwb/test/prediction_test.cpp` (extended).
+- **Usage:** `bash run_straight.sh --controller layered [--gui]`, then
+  `python3 -m evaluation.mixed_report RUN_FOLDER` for outcome, true clearance, reversing time,
+  takeovers and IMM classification per obstacle kind. Rebuild with `bash build_nav2.sh`
+  (the Track message changed).
+- **Notes:** Defaults are unchanged. `--controller` defaults to `predictive`; the new critic
+  parameters default to off; the `supervisor` launch argument defaults to false; and
+  `Tracker()` still builds constant-velocity tracks. The tracks CSV gained four trailing
+  columns, and the trial CSV gained a trailing `supervisor` column. On the direct route,
+  a briefly stale track stream now only forbids speeding up (`hold_forward_heading` only).
+  The earlier lane-memory staging fixes were withdrawn, because they only suit
+  back-and-forth motion. `evaluation/compare_direct.py` remains as a before/after page for
+  direct-route folders.
+
+### 2026-12-13 — Failure diagnosis for direct-route runs (Claude Code, main session)
+- **What:** An offline tool that explains how each direct run ended, using the recorded
+  Gazebo truth. It names the obstacle that was actually touched (from the contact log),
+  replays the staging decisions before contact, and assigns a failure mode: `reversal`
+  (the obstacle turned around during a reserved crossing, and the robot then stopped in
+  its path), `held` (the staging line was too close), `moving`, `near miss` or `clean`.
+  At the moment the reservation is dropped, it also computes the true gap for two
+  counterfactuals: full acceleration to 0.45 m/s, or braking. It scores every track
+  forecast against truth: error per lead, and how often the truth falls inside the 90 %
+  ellipse.
+- **Files:** `evaluation/diagnose_direct.py` (new). Writes `<run>/diagnosis.json`, plus
+  `diagnosis.md`, `diagnosis.csv`, `forecast_error.csv` and `diagnosis.png` in the folder.
+- **Usage:** `python3 -m evaluation.diagnose_direct runs/direct-sweep [--mode predictive|reactive|all]`;
+  the modes are described in the module docstring.
+- **Notes:** Read-only on run data. Findings for the 13 predictive runs in
+  `runs/direct-sweep` (costmap resolution 0.05 m, before the merge):
+  - 7 of the 9 collisions are `reversal`. In every one of them, accelerating through at
+    the moment the reservation was dropped would have left a true gap of 0.33–0.57 m.
+  - The other 2 collisions are `held`. The 3 `near miss` runs failed the same way: lanes
+    tilted 7–8°, and staging lines 0.20–0.27 m from the true path, where the design
+    margin is at least 0.42 m.
+  - Track position error at lead 0 has a median of 0.16 m (LiDAR centroid bias), and
+    only 2 % of the 90 % ellipses contain the truth.
+  - At 4 s the 90th-percentile error is 2.2 m, and constant-velocity forecasts run past
+    the room walls.
 
 ### 2026-12-13 — Merge of GitHub `main` (`c4fcf69`) into the local work (Claude Code, side session)
 - **What:** Both sides had added a new `evaluation/direct.py` with different contents.

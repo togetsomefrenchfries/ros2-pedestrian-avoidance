@@ -38,17 +38,20 @@ class HeadingTests(unittest.TestCase):
             self.assertEqual(yaml.safe_load(target.read_text()), baseline)
             configure_controller(target, True)
             changed = yaml.safe_load(target.read_text())
-            control = changed['controller_server']['ros__parameters']['Predictive']
-            control['critics'].remove('GoalAlign')
-            control.pop('GoalAlign.scale')
-            control.pop('GoalAlign.forward_point_distance')
+            # The same steering options apply to the Layered controller.
+            for name in ('Predictive', 'Layered'):
+                control = changed['controller_server']['ros__parameters'][name]
+                control['critics'].remove('GoalAlign')
+                control.pop('GoalAlign.scale')
+                control.pop('GoalAlign.forward_point_distance')
             self.assertEqual(changed, baseline)
             configure_controller(target, False, local_goal=True)
             changed = yaml.safe_load(target.read_text())
-            control = changed['controller_server']['ros__parameters']['Predictive']
-            self.assertEqual(control.pop('forward_prune_distance'), .85)
-            self.assertEqual(control.pop('prune_distance'), .65)
-            self.assertTrue(control.pop('shorten_transformed_plan'))
+            for name in ('Predictive', 'Layered'):
+                control = changed['controller_server']['ros__parameters'][name]
+                self.assertEqual(control.pop('forward_prune_distance'), .85)
+                self.assertEqual(control.pop('prune_distance'), .65)
+                self.assertTrue(control.pop('shorten_transformed_plan'))
             self.assertEqual(changed, baseline)
 
     def test_turn_error_does_not_rotate_the_corrected_path(self):

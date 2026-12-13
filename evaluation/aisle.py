@@ -19,7 +19,13 @@ from simulation.world import write_world
 
 def configure_controller(target, align, map_boxes=False, local_goal=False):
     config = yaml.safe_load((ROOT / 'nav2/controller.yaml').read_text())
-    predictive = config['controller_server']['ros__parameters']['Predictive']
+    parameters = config['controller_server']['ros__parameters']
+    for name in ('Predictive', 'Layered'):
+        tune_controller(parameters[name], align, map_boxes, local_goal)
+    target.write_text(yaml.safe_dump(config, sort_keys=False))
+
+
+def tune_controller(predictive, align, map_boxes, local_goal):
     if local_goal:
         # DWB searches for the first pose inside prune_distance before
         # dropping poses beyond forward_prune_distance. Keep them ordered.
@@ -34,7 +40,6 @@ def configure_controller(target, align, map_boxes=False, local_goal=False):
         # Fixed floor plan only, in metres and radians. No live model poses.
         predictive['crowd_dwb::PredictiveCritic.map_boxes'] = [
             6.7, 3.05, .65, .45, .3, 10., -3.1, .55, .50, -.35]
-    target.write_text(yaml.safe_dump(config, sort_keys=False))
 
 
 def record_truth(stream):
@@ -72,6 +77,8 @@ def main():
     parser.add_argument('--domain', type=int, default=87)
     parser.add_argument('--start', type=float, default=15.3)
     parser.add_argument('--gui', action='store_true')
+    parser.add_argument('--scenario', choices=('crowd12', 'mixed6'), default='crowd12',
+                        help='mixed6: two spawning belts, two sinusoidal lanes, arc and stop-go.')
     estimator = parser.add_mutually_exclusive_group()
     estimator.add_argument('--corrected', action='store_true', help='Use IMU heading directly.')
     estimator.add_argument('--ekf', action='store_true', help='Fuse wheel increments and IMU yaw via EKF.')
@@ -85,6 +92,8 @@ def main():
     parser.add_argument('--sensors', choices=PROFILES, default='ideal',
                         help='realistic: drifting MEMS gyro heading and wheel calibration error.')
     parser.add_argument('--sensor-seed', type=int, help='IMU error seed (default: --seed).')
+    parser.add_argument('--controller', choices=('predictive', 'layered'), default='predictive',
+                        help='layered: IMM tracks, path-soft Layered DWB and the safety supervisor.')
     args = parser.parse_args()
     imu_odom = args.corrected or args.ekf
     if (args.filter_walls or args.map_boxes) and not imu_odom:
@@ -108,7 +117,10 @@ def main():
         label += '-map'
     if args.local_goal:
         label += '-local'
-    folder = Path(mkdtemp(prefix=f'aisle-{label}-', dir=runs))
+    if args.controller == 'layered':
+        label = 'layered-' + label
+    route = 'straight' if args.scenario == 'mixed6' else 'aisle'
+    folder = Path(mkdtemp(prefix=f'{route}-{label}-', dir=runs))
     print(folder, flush=True)
     (folder / 'settings.json').write_text(json.dumps(vars(args), indent=2))
     os.environ['GZ_PARTITION'] = 'test_' + folder.name
@@ -116,14 +128,21 @@ def main():
     for key in ('ROS_LOG_DIR', 'ROS_HOME', 'GZ_HOMEDIR'):
         (folder / key).mkdir()
         env[key] = str(folder / key)
-    write_world(folder / 'arena.sdf', args.seed, 'crowd')
-    configure_controller(folder / 'controller.yaml', args.align, args.map_boxes, args.local_goal)
+    write_world(folder / 'arena.sdf', args.seed, 'crowd', spec=args.scenario)
+    configure_controller(folder / 'controller.yaml', args.align,
+                         args.map_boxes and args.scenario != 'mixed6', args.local_goal)
     robot = write_robot_model(folder / 'burger.sdf', args.sensors)
+    if args.scenario == 'mixed6':
+        from simulation.mixed_motion import add_robot_contacts
+        add_robot_contacts(robot)
     (folder / 'sensors.json').write_text(json.dumps(describe(args.sensors, args.sensor_seed), indent=2))
     launch = ['ros2', 'launch', str(ROOT / 'simulation/environment.launch.py'),
               f'controller_file:={folder / "controller.yaml"}',
               f'run_dir:={folder}', f'gui:={str(args.gui).lower()}', f'seed:={args.seed}',
+              f'crowd_spec:={args.scenario}',
               f'robot_sdf:={robot}', f'sensor_profile:={args.sensors}', f'sensor_seed:={args.sensor_seed}']
+    if args.controller == 'layered':
+        launch.append('supervisor:=true')
     if imu_odom:
         launch.append('imu_odom:=true')
     if args.ekf:
@@ -131,6 +150,8 @@ def main():
         launch.append(f'ekf_model:={args.ekf_model}')
     bag = ['ros2', 'bag', 'record', '--use-sim-time', '-s', 'sqlite3',
            '-o', str(folder / 'bag'), '--topics', *BAG_TOPICS, '/imu', '/crowd/dynamics']
+    if args.controller == 'layered':
+        bag += ['/cmd_vel_nav', '/crowd/supervisor']
     if imu_odom:
         bag.append('/wheel/odom')
     if args.sensors != 'ideal':
@@ -139,8 +160,10 @@ def main():
         observer = record_truth(stream)
         try:
             with background(bag, env, folder / 'bag.log'), background(launch, env, folder / 'environment.log'):
-                subprocess.run([sys.executable, 'planner.py', '--mode', 'predictive',
-                                '--route', 'aisle', '--start-at', str(args.start),
+                subprocess.run([sys.executable, 'planner.py', '--mode', args.controller,
+                                '--route', route,
+                                '--start-at', str(args.start),
+                                *(['--retain-stopped'] if args.scenario == 'mixed6' else []),
                                 *(['--filter-walls'] if args.filter_walls else []),
                                 '--output', str(folder / 'trial')], cwd=ROOT, env=env,
                                timeout=900, check=False)

@@ -136,8 +136,9 @@ def write_world(target, seed, fixture='crowd', crossing_case='matched', spec=Non
             ('west', '-1.93 0 0.45 0 0 0', '0.14 7.6 0.9'),
         ]:
             fixed_box(world, label, pose, size)
-        fixed_box(world, 'crate', '6.7 3.05 0.25 0 0 0.3', '0.65 0.45 0.5', '0.08 0.32 0.88 1', landmark=True)
-        fixed_box(world, 'low_block', '10 -3.1 0.12 0 0 -0.35', '0.55 0.5 0.24', '0.08 0.32 0.88 1', landmark=True)
+        if spec != 'mixed6':
+            fixed_box(world, 'crate', '6.7 3.05 0.25 0 0 0.3', '0.65 0.45 0.5', '0.08 0.32 0.88 1', landmark=True)
+            fixed_box(world, 'low_block', '10 -3.1 0.12 0 0 -0.35', '0.55 0.5 0.24', '0.08 0.32 0.88 1', landmark=True)
     light = element(world, 'light', name='sun', type='directional')
     element(light, 'pose', '0 0 5 0 0 0')
     element(light, 'direction', '-0.4 0.1 -1')
@@ -148,6 +149,13 @@ def write_world(target, seed, fixture='crowd', crossing_case='matched', spec=Non
                         '0 1 0', -2 * CROSSING_Y - 0.04, 0.04, topic(0),
                         'cylinder', {'radius': '0.19', 'length': '0.60'}, OBSTACLE_COLORS[0])
     else:
+        if spec == 'mixed6':
+            from simulation.mixed_motion import add_model, positions
+            for name, xy in positions(0.).items():
+                add_model(world, name, xy)
+            ET.indent(root)
+            ET.ElementTree(root).write(target, encoding='utf-8', xml_declaration=True)
+            return
         spec = load_spec(spec)
         for index, route in enumerate(routes(seed, spec)):
             shape, dimensions, height = (CYLINDER if spec.shape == 'cylinder'

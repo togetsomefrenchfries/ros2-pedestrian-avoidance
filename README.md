@@ -27,8 +27,12 @@ for a comparison of the controller configurations.
 | `bash project.sh direct --kf` | Open the straight 12-obstacle trial with IMU heading and live Kalman predictions in Gazebo |
 | `bash project.sh direct --no-kf` | Run the same trial with the overlay initially hidden (default) |
 | `bash project.sh demo` | Run the improved 12-obstacle aisle trial headlessly |
+| `bash project.sh straight --gui` | Drive straight through 6–8 obstacles: two spawning belts, two sinusoidal lanes, a 45-degree arc and stop-and-go |
 | `bash project.sh baseline --gui` | Run the original predictive aisle configuration |
 | `bash project.sh crossing --with-fixed --case stop` | Compare reactive, fixed and predictive DWB in the stop scenario |
+
+See [mixed scenario and Mahalanobis association](MIXED_SCENARIO.md) for motion
+parameters, obstacle speeds below 0.45 m/s, and the statistical association gate.
 
 The launcher uses system Python and the installed Jazzy packages in its own
 process. It ignores inherited course overlays and builds only `nav2/crowd_dwb`.
@@ -229,13 +233,15 @@ The earlier screened attempt stalled before the goal after publishing moving tra
 | Component | Role |
 | --- | --- |
 | `simulation/` | Gazebo arena, moving obstacle commands, contact reset, and environment launch |
-| `dynamic_avoidance/tracking.py` | LiDAR clustering, cluster association, Kalman tracking, retained velocity through brief occlusion |
+| `dynamic_avoidance/tracking.py` | LiDAR clustering, Mahalanobis-gated association, Kalman tracking, retained velocity through brief occlusion |
+| `dynamic_avoidance/imm.py` | Circle-fit LiDAR centres and three-mode IMM tracks for the `layered` controller |
+| `dynamic_avoidance/supervisor.py` | Safety supervisor between Nav2 and the robot for the `layered` controller |
 | `dynamic_avoidance/trial.py` | Publishes typed track estimates, sends a Nav2 FollowPath goal, and records sensor logs |
 | `nav2/controller.yaml` | Configures Nav2 Controller Server, standard DWB critics, local costmap, and forward-only velocity sampling |
 | `nav2/crowd_dwb` | Custom DWB critic and ROS track interfaces |
 | `evaluation/summarize.py` | Summarizes measured trial outcomes and motion |
 
-DWB selects local trajectories. The custom critic compares each candidate pose with the track prediction at the matching time. It rejects imminent footprint overlap and penalizes shortfalls from the 0.30 m desired gap, with a term for forecast uncertainty. The 0.30 m value is a soft preference in the predictive critic; near-term inferred footprint overlap is a rejection. The configured forward minimum is zero. Reverse is excluded. The separate Python trajectory sampler and stop-line controller have been retired.
+DWB selects local trajectories. The custom critic compares each candidate pose with the track prediction at the matching time. It rejects imminent footprint overlap and penalizes shortfalls from the 0.30 m desired gap, with a term for forecast uncertainty. The 0.30 m value is a soft preference in the predictive critic; near-term inferred footprint overlap is a rejection. The configured forward minimum is zero. Reverse is excluded, except in the `Layered` controller (see [Layered avoidance](#layered-avoidance-on-the-mixed-motion-route)). The separate Python trajectory sampler and stop-line controller have been retired.
 
 ## Staged direct-route navigation
 
@@ -283,6 +289,51 @@ python3 evaluation/summarize.py runs/dwb-*/trial.csv
 
 The staged controller checks the cruise-speed rollout on approach. If it reaches the braking boundary without a reservation, it waits until wheel odometry indicates it has stopped, then tests 0.22, 0.30, 0.38, and 0.45 m/s in order. Each rollout includes acceleration through the active sweep and checks whether there is room to brake beyond it. The robot can keep moving through alignment, and the CSV records the prior landmark’s relative position while its LiDAR track is retained. DWB prefers the selected speed subject to its live LiDAR and trajectory checks. Each scan revalidates the reserved speed and checks other available speeds if it becomes infeasible. The trial CSV records the checks and indicates when DWB reports holding for collision risk. The terminal reports each crossing reservation and the confidence-based progress transitions.
 
+## Layered avoidance on the mixed-motion route
+
+The `layered` controller is built for obstacles that do not just sweep back and
+forth. It has three layers:
+
+1. **Prediction** (`dynamic_avoidance/imm.py`). Each LiDAR cluster is fitted with a
+   circle of the pedestrian radius, because the mean of the returns sits about
+   0.4 r in front of the true centre. Each track runs a three-mode IMM
+   (stationary, uniform, maneuver), so its forecast spread grows faster when it is
+   not moving steadily.
+2. **Planner** (`Layered` in `nav2/controller.yaml`). DWB with the reference path as
+   a soft preference (PathDist 8, PathAlign 6, against 26 and 18 in `Predictive`),
+   slow reversing down to −0.10 m/s at a cost, and a hard bounded-acceleration
+   check for the first second of every forecast. Forecasts are clipped to the floor.
+3. **Supervisor** (`dynamic_avoidance/supervisor.py`). It sits between Nav2 and the
+   robot. If the planner's command, stopping included, is forecast to touch an
+   obstacle within 1.5 s, it takes over with whichever of brake, full forward or
+   full reverse (straight or turning) keeps the largest forecast gap.
+
+```bash
+bash run_straight.sh --controller layered --start 6 [--gui]
+bash run_straight.sh --controller predictive --start 6
+python3 -m evaluation.mixed_report runs/straight-*/
+```
+
+`mixed6` motion is deterministic, so a pair of runs with the same `--start` meets the
+obstacles in the same state. Paired results so far (13 December 2026; the 40 s pair
+was still running). Gap is the smallest true footprint gap from Gazebo, with a
+round-robot radius of 0.105 m:
+
+| Start (s) | Predictive | Layered | Layered reversing | Supervisor takeovers |
+| --- | --- | --- | --- | --- |
+| 6 | collision at 38.2 s (gap 0.02 m) | goal in 78.4 s (gap 0.18 m) | 1.6 s | 1 |
+| 12 | collision at 7.5 s (gap 0.02 m) | goal in 87.3 s (gap 0.22 m) | 1.8 s | 1 |
+| 15.3 | goal in 84.7 s (gap 0.31 m) | goal in 84.0 s (gap 0.28 m) | 0.6 s | 1 |
+| 22 | goal in 78.1 s (gap 0.30 m) | goal in 77.3 s (gap 0.21 m) | 0 s | 0 |
+| 30 | collision at 28.6 s (gap 0.03 m) | goal in 84.8 s (gap 0.16 m) | 1.9 s | 5 |
+
+Layered reached the goal in all 5 pairs, while Predictive collided in 3 of them, with
+similar travel times. It almost never left the centreline (at most 0.15 m). The
+collisions were avoided by waiting and by the supervisor's short reverse escapes,
+not by detours. The IMM labels paused stop-and-go obstacles as stationary (81 %) and
+belts as uniform (91 %), but it also labels most reversals and arcs as uniform.
+See [MIXED_SCENARIO.md](MIXED_SCENARIO.md) for the lane definitions.
+
 ## Replay finished trials without Gazebo
 
 `evaluation/replay.py` rebuilds a finished run from its logs as a self-contained HTML
@@ -305,8 +356,10 @@ open a page in the Windows browser with
 
 The map shows:
 - the Gazebo robot pose (solid) and the `/odom` pose the planner used (dashed);
-- true obstacle poses from `obstacles.csv`. Older runs without that file use the seeded
-  command schedule, which ignores joint lag;
+- true obstacle poses from `obstacles.csv`, or from `obstacle_truth.csv` for `mixed6`
+  runs, where belt cylinders appear only while they exist and each lane is drawn along
+  the path its obstacles took. Older runs without either file use the seeded command
+  schedule, which ignores joint lag;
 - LiDAR tracks with 2σ ellipses and +1 s and +2 s forecasts;
 - raw LiDAR returns placed with the believed pose, so heading drift shows up as rotated
   walls;

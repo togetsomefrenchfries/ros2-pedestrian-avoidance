@@ -121,12 +121,23 @@ def read_scans(run, t0, t1):
     return scans, ''
 
 
+def load_metrics(run):
+    """metrics.json from the batch runners, else the planner's own trial/result.json."""
+    for name in ('metrics.json', 'trial/result.json'):
+        if (run / name).exists():
+            return json.loads((run / name).read_text())
+    return {}
+
+
 def build(run, with_scan=True):
     run = Path(run)
-    metrics = json.loads((run / 'metrics.json').read_text()) if (run / 'metrics.json').exists() else {}
+    metrics = load_metrics(run)
     settings = {}
     if (run / 'settings.json').exists():
         settings = json.loads((run / 'settings.json').read_text())
+    elif (run / 'settings.yaml').exists():  # evaluation.direct_view runs
+        import yaml
+        settings = yaml.safe_load((run / 'settings.yaml').read_text()) or {}
     planner = {}
     if (run / 'trial/settings.txt').exists():
         for line in (run / 'trial/settings.txt').read_text().splitlines():
@@ -162,9 +173,44 @@ def build(run, with_scan=True):
 
     # Obstacles: recorded poses if present, otherwise the commanded sweep.
     obstacle_source = 'Gazebo poses (obstacles.csv)'
-    names = sorted(radii, key=lambda n: int(n.rsplit('_', 1)[1]))
+    def order(name):
+        suffix = name.rsplit('_', 1)[1]
+        return (0, int(suffix), name) if suffix.lstrip('-').isdigit() else (1, 0, name)
+
+    names = sorted(radii, key=order)
     obstacles = {}
-    if (run / 'obstacles.csv').exists():
+    lane_paths = None
+    if (run / 'obstacle_truth.csv').exists() and not (run / 'obstacles.csv').exists():
+        # mixed6: belt cylinders are spawned and removed, so each one is shown
+        # only between its first and last recorded pose.
+        obstacle_source = 'Gazebo poses (obstacle_truth.csv)'
+        by_name = {}
+        for r in read_csv(run / 'obstacle_truth.csv'):
+            by_name.setdefault(r['name'], []).append((float(r['sim_s']), float(r['x_m']), float(r['y_m'])))
+        for name, samples in by_name.items():
+            a = np.array(sorted(samples))
+            xy = np.column_stack([np.interp(times, a[:, 0], a[:, 1]), np.interp(times, a[:, 0], a[:, 2])])
+            xy[(times < a[0, 0] - STEP) | (times > a[-1, 0] + STEP)] = np.nan
+            obstacles[name] = xy
+            radii.setdefault(name, 0.19)  # mixed6 pedestrian cylinders
+        names = sorted(obstacles, key=order)
+        # Lanes as the paths the obstacles actually took: every belt passage
+        # shares one lane, and the arc lane is drawn curved.
+        lanes = {}
+        for name, samples in by_name.items():
+            lane = name.removeprefix('crowd_obstacle_')
+            head, _, tail = lane.rpartition('_')
+            if head and tail.lstrip('-').isdigit():
+                lane = head
+            lanes.setdefault(lane, []).extend((x, y) for _, x, y in samples)
+        lane_paths = []
+        for points in lanes.values():
+            a = np.array(sorted(points, key=lambda p: p[1]))
+            edges = np.linspace(a[0, 1], a[-1, 1], 25)
+            which = np.clip(np.searchsorted(edges, a[:, 1], side='right') - 1, 0, len(edges) - 2)
+            path = [a[0]] + [a[which == k].mean(axis=0) for k in range(len(edges) - 1) if (which == k).any()] + [a[-1]]
+            lane_paths.append([r3(v) for point in path for v in point])
+    elif (run / 'obstacles.csv').exists():
         by_name = {}
         for r in read_csv(run / 'obstacles.csv'):
             by_name.setdefault(r['name'], []).append((float(r['sim_s']), float(r['x_m']), float(r['y_m'])))
@@ -174,7 +220,9 @@ def build(run, with_scan=True):
                 obstacles[name] = np.column_stack([np.interp(times, a[:, 0], a[:, 1]),
                                                    np.interp(times, a[:, 0], a[:, 2])])
     sweeps = []
-    if fixture == 'crowd':
+    if lane_paths is not None:
+        sweeps = lane_paths
+    elif fixture == 'crowd':
         for index, lane in enumerate(routes(seed, spec)):
             ux, uy = math.sin(lane.tilt), math.cos(lane.tilt)
             sweeps.append([r3(lane.x - lane.amplitude * ux), r3(-lane.amplitude * uy),
@@ -192,10 +240,13 @@ def build(run, with_scan=True):
     for name in names:
         d = np.hypot(obstacles[name][:, 0] - true_xy[:, 0], obstacles[name][:, 1] - true_xy[:, 1])
         d -= radii[name] + ROBOT_RADIUS
-        better = ~(d >= clearance)
+        better = np.isfinite(d) & ~(d >= clearance)
         clearance[better] = d[better]
         for i in np.flatnonzero(better):
             nearest[i] = names.index(name)
+
+    if 'min_clearance_m' not in metrics and np.isfinite(clearance).any():
+        metrics['min_clearance_m'] = float(np.nanmin(clearance))
 
     # Planner samples: last sample at or before each frame.
     idx = np.searchsorted(tt, times + 1e-6, side='right') - 1
@@ -247,8 +298,10 @@ def build(run, with_scan=True):
     scans, scan_note = (read_scans(run, t_begin, t_end) if with_scan else ([], 'skipped (--no-scan)'))
 
     start_pose = (float(rows[0]['odom_x_m']), float(rows[0]['odom_y_m'])) if rows else (0., 0.)
-    label = ' · '.join(str(v) for v in (settings.get('crowd') or fixture, planner.get('mode'),
-                                       f'route {route}', f'seed {seed}') if v)
+    scenario = settings.get('crowd') or settings.get('scenario') or fixture
+    # mixed6 motion is deterministic; its runs differ by start offset, not seed.
+    variant = f"start {settings['start']:g} s" if scenario == 'mixed6' and 'start' in settings else f'seed {seed}'
+    label = ' · '.join(str(v) for v in (scenario, planner.get('mode'), f'route {route}', variant) if v)
     return dict(
         run=run.name, label=label, fixture=fixture, route=route, start=round(start, 3),
         step=STEP, t0=round(float(times[0]), 3), n=len(times),
@@ -257,7 +310,7 @@ def build(run, with_scan=True):
         goal=[CROSSING_GOAL_X if route == 'crossing' else GOAL_X, 0.],
         obstacleSource=obstacle_source, scanNote=scan_note, robotRadius=ROBOT_RADIUS,
         obstacles=[dict(name=n, r=round(radii[n], 3),
-                        xy=np.round(obstacles[n], 3).ravel().tolist()) for n in names],
+                        xy=[r3(v) if np.isfinite(v) else None for v in obstacles[n].ravel()]) for n in names],
         truth=np.round(true_xy, 4).ravel().tolist(),
         clearance=[r3(c) if np.isfinite(c) else None for c in clearance], nearest=nearest,
         believed=believed, trackFrames=track_frames, tracks=track_table, scans=scans)
@@ -277,7 +330,7 @@ def write_index(folder, entries):
     for run, data in entries:
         m = data['metrics']
         cells = [f'<a href="{html.escape(run.name)}/replay.html">{html.escape(run.name)}</a>',
-                 html.escape(str(m.get('crowd', data['fixture']))), html.escape(data['label'].split(' · ')[1]
+                 html.escape(str(m.get('crowd', data['label'].split(' · ')[0]))), html.escape(data['label'].split(' · ')[1]
                                                                             if ' · ' in data['label'] else ''),
                  str(m.get('seed', '')), html.escape(str(m.get('outcome', '?'))),
                  f"{m['elapsed_s']:.1f}" if 'elapsed_s' in m else '',
@@ -297,10 +350,13 @@ def main():
     parser.add_argument('--no-scan', action='store_true', help='leave out raw LiDAR returns')
     args = parser.parse_args()
     for path in args.paths:
-        # In a folder, only finished runs (metrics.json is written last); a run in progress is skipped.
-        runs = [path] if (path / 'truth.csv').exists() else sorted(
-            p.parent for p in path.glob('*/metrics.json')
-            if (p.parent / 'truth.csv').exists() and (p.parent / 'trial/trial.csv').exists())
+        # In a folder, only finished runs (metrics.json or trial/result.json is written last).
+        if (path / 'truth.csv').exists():
+            runs = [path]
+        else:
+            done = {p.parent for p in path.glob('*/metrics.json')}
+            done |= {p.parent.parent for p in path.glob('*/trial/result.json')}
+            runs = sorted(r for r in done if (r / 'truth.csv').exists() and (r / 'trial/trial.csv').exists())
         if not runs:
             raise SystemExit(f'{path}: no run with truth.csv and trial/trial.csv')
         entries = []
@@ -312,7 +368,8 @@ def main():
                 continue
             target = write_page(run, data)
             # The index needs the nested motion metrics that the page leaves out.
-            data['metrics'] = json.loads((run / 'metrics.json').read_text()) if (run / 'metrics.json').exists() else {}
+            data['metrics'] = {**load_metrics(run), **{k: v for k, v in data['metrics'].items()
+                                                         if k == 'min_clearance_m'}}
             entries.append((run, data))
             print(f'{target}  ({target.stat().st_size / 1e6:.1f} MB)')
         if path not in runs and entries:
@@ -513,7 +570,10 @@ function draw() {
   for (let x = Math.ceil(wx0 / stepM) * stepM; x <= wx1; x += stepM) ctx.fillText(`${x}`, px(x) + 2, h - 4);
   // sweeps
   ctx.strokeStyle = css('--sweep'); ctx.lineCap = 'round'; ctx.lineWidth = Math.max(4, .38 * view.scale);
-  for (const s of D.sweeps) { ctx.beginPath(); ctx.moveTo(px(s[0]), py(s[1])); ctx.lineTo(px(s[2]), py(s[3])); ctx.stroke(); }
+  for (const s of D.sweeps) {  // a polyline [x0, y0, x1, y1, ...]
+    ctx.beginPath(); ctx.moveTo(px(s[0]), py(s[1]));
+    for (let k = 2; k + 1 < s.length; k += 2) ctx.lineTo(px(s[k]), py(s[k + 1]));
+    ctx.stroke(); }
   ctx.lineCap = 'butt';
   // statics
   for (const s of D.statics) {
@@ -563,6 +623,7 @@ function draw() {
   // obstacles (true)
   D.obstacles.forEach((o, k) => {
     const x = o.xy[2 * frame], y = o.xy[2 * frame + 1];
+    if (x === null || y === null) return;  // not spawned yet, or removed
     const hit = D.nearest[frame] === k && D.clearance[frame] !== null && D.clearance[frame] < 0;
     circle(ctx, x, y, o.r, css('--obstacle') + 'cc', hit ? css('--critical') : null, 3);
     ctx.fillStyle = css('--text-primary'); ctx.font = '11px system-ui'; ctx.fillText(o.name.replace('crowd_obstacle_', '#'), px(x) + o.r * view.scale + 3, py(y) - 3);

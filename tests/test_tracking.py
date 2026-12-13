@@ -3,7 +3,8 @@ import unittest
 
 import numpy as np
 
-from dynamic_avoidance.tracking import Track, Tracker, on_arena_wall, segment_scan
+from dynamic_avoidance.tracking import (ASSOCIATION_GATE_D2, Track, Tracker,
+                                        association_costs, on_arena_wall, segment_scan)
 
 
 class SegmentationTests(unittest.TestCase):
@@ -34,6 +35,39 @@ class SegmentationTests(unittest.TestCase):
 
 
 class TrackingTests(unittest.TestCase):
+    def test_mahalanobis_gate_follows_uncertainty_direction(self):
+        track = Track(np.zeros(4), 0., .19, 1,
+                      covariance=np.diag([.04, .0004, .01, .01]))
+        costs = association_costs([track], np.array([[.2, 0.], [0., .2]]))[0]
+        self.assertLess(costs[0], ASSOCIATION_GATE_D2)
+        self.assertGreater(costs[1], ASSOCIATION_GATE_D2)
+        self.assertAlmostEqual(costs[0], .04 / .0416)
+
+    def test_association_can_choose_farther_but_statistically_consistent_track(self):
+        tracker = Tracker()
+        narrow = Track(np.zeros(4), 0., .19, 1,
+                       covariance=np.diag([.0001, .0001, .01, .01]))
+        broad = Track(np.array([.3, 0., 0., 0.]), 0., .19, 2,
+                      covariance=np.diag([.04, .0001, .01, .01]))
+        tracker.tracks = [narrow, broad]
+        group = np.array([[.05, 0.], [.1, 0.], [.15, 0.]])
+        self.assertIs(tracker.update([group], 0.)[0], broad)
+
+    def test_out_of_gate_measurement_creates_new_track(self):
+        tracker = Tracker()
+        group = np.array([[-.05, 0.], [0., 0.], [.05, 0.]])
+        original = tracker.update([group], 0.)[0]
+        result = tracker.update([group + [0., 2.]], .1)
+        self.assertIsNot(result[0], original)
+        self.assertEqual(result[0].identifier, 2)
+
+    def test_one_track_cannot_claim_two_clusters(self):
+        tracker = Tracker()
+        group = np.array([[-.05, 0.], [0., 0.], [.05, 0.]])
+        tracker.update([group], 0.)
+        result = tracker.update([group, group + [.15, 0.]], .1)
+        self.assertNotEqual(result[0].identifier, result[1].identifier)
+
     def test_retained_mover_survives_stop_but_not_expiry(self):
         tracker = Tracker()
         for step in range(18):

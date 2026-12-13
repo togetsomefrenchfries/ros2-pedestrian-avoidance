@@ -43,13 +43,6 @@ double timeAt(const dwb_msgs::msg::Trajectory2D & trajectory, std::size_t i)
   return time;
 }
 
-RelativePoint separation(
-  const geometry_msgs::msg::Pose2D & robot, const msg::Track & landmark, double time)
-{
-  return {robot.x - landmark.x - time * landmark.vx,
-          robot.y - landmark.y - time * landmark.vy};
-}
-
 bool sameCommand(const msg::TrajectoryCheck & report, const nav_2d_msgs::msg::Twist2D & command)
 {
   return std::abs(report.command_speed_mps - command.x) < 1e-6 &&
@@ -85,6 +78,25 @@ public:
     }
     hold_forward_heading_ = node->declare_parameter<bool>(
       dwb_plugin_name_ + "." + name_ + ".hold_forward_heading", false);
+    const auto prefix = dwb_plugin_name_ + "." + name_ + ".";
+    // Layered framework (all off by default, so existing controllers keep
+    // their behaviour): a bounded-acceleration hard check at short lead
+    // times, forecasts clipped to the floor, and a cost on reversing.
+    max_obstacle_accel_ = node->declare_parameter<double>(prefix + "max_obstacle_accel", 0.0);
+    hard_horizon_ = node->declare_parameter<double>(prefix + "hard_horizon", 1.0);
+    hard_sigma_scale_ = node->declare_parameter<double>(prefix + "hard_sigma_scale", 1.0);
+    reverse_penalty_ = node->declare_parameter<double>(prefix + "reverse_penalty", 0.0);
+    const auto bounds = node->declare_parameter<std::vector<double>>(
+      prefix + "arena_bounds", std::vector<double>{});
+    if (!bounds.empty()) {
+      if (bounds.size() != 4 || bounds[0] >= bounds[1] || bounds[2] >= bounds[3]) {
+        throw std::invalid_argument("arena_bounds requires min_x, max_x, min_y, max_y");
+      }
+      arena_ = {true, bounds[0], bounds[1], bounds[2], bounds[3]};
+    }
+    if (max_obstacle_accel_ < 0.0 || hard_horizon_ <= kFirstRiskTime || reverse_penalty_ < 0.0) {
+      throw std::invalid_argument("invalid layered critic parameters");
+    }
     diagnostics_ = rclcpp::create_publisher<msg::TrajectoryCheck>(*node, "/crowd/dynamics", rclcpp::QoS(5));
     subscription_ = node->create_subscription<msg::TrackArray>(
       "/crowd/tracks", rclcpp::QoS(5),
@@ -140,7 +152,7 @@ public:
       for (const auto & pose : trajectory.poses) {
         const double gap = box.distance(pose.x, pose.y) - robot_radius_;
         // At 0.22 m/s with 0.1 s samples the nearest sample is within 1.1 cm.
-        if (gap < 0.04 && trajectory.velocity.x > 1e-6) {
+        if (gap < 0.04 && moving(trajectory)) {
           throw dwb_core::IllegalTrajectoryException(name_, "mapped box clearance");
         }
         map_cost = std::max(map_cost, 1.5 * (0.16 - gap));
@@ -163,7 +175,12 @@ public:
       heading_cost = heading_error(trajectory.poses.back().theta);
     }
     if (!batch_) {
-      if (trajectory.velocity.x > 1e-6) {
+      // Direct route: at speed the acceleration limit leaves no zero-speed
+      // sample, so rejecting every moving candidate makes DWB fail and the
+      // controller stop dead, possibly inside a sweep it was escaping. While
+      // the track stream is briefly stale, forbid speeding up instead.
+      const double allowed = hold_forward_heading_ ? std::abs(linear_speed_) + 1e-6 : 1e-6;
+      if (std::abs(trajectory.velocity.x) > allowed) {
         throw dwb_core::IllegalTrajectoryException(name_, "no fresh track stream");
       }
       return heading_cost + map_cost;
@@ -227,15 +244,22 @@ public:
           report.minimum_footprint_gap_m = gap;
           report.minimum_gap_time_s = lead;
         }
-        if (trajectory.velocity.x > 1e-6 && gap <= 0.0) {
+        if (moving(trajectory) && gap <= 0.0) {
           ++rejected_;
           throw dwb_core::IllegalTrajectoryException(name_, "predicted swept collision");
         }
         cost = std::max(cost, riskAt(track, at_closest, lead, footprint).cost);
 
-        // Evaluate the short interval separately when the closest point for
-        // the entire segment is after the near-term uncertainty cutoff.
-        if (start < kUncertaintyStopTime) {
+        if (max_obstacle_accel_ > 0.0) {
+          if (start < hard_horizon_ && moving(trajectory) &&
+            violatesReachable(track, first, last, start, end, minimum, footprint))
+          {
+            ++rejected_;
+            throw dwb_core::IllegalTrajectoryException(name_, "inside reachable set");
+          }
+        } else if (start < kUncertaintyStopTime) {
+          // Evaluate the short interval separately when the closest point for
+          // the entire segment is after the near-term uncertainty cutoff.
           const double near_end = std::min(end, kUncertaintyStopTime);
           const auto near_first = interpolate(first, last, minimum);
           const auto near_last = interpolate(first, last, (near_end - start) / (end - start));
@@ -266,6 +290,7 @@ public:
     if (hold_forward_heading_ && reserved_speed <= 0.0) {
       speed_cost = kDirectProgressWeight * std::max(0.0, speed_cap - trajectory.velocity.x);
     }
+    speed_cost += reverse_penalty_ * std::max(0.0, -trajectory.velocity.x);
     return cost + heading_cost + map_cost + speed_cost;
   }
 
@@ -283,13 +308,61 @@ public:
   }
 
 private:
+  static bool moving(const dwb_msgs::msg::Trajectory2D & trajectory)
+  {
+    return std::abs(trajectory.velocity.x) > 1e-6;
+  }
+
+  static double processNoise(const msg::Track & track)
+  {
+    return track.process_noise > 0.0 ? track.process_noise : kWhiteAcceleration;
+  }
+
+  // Robot minus forecast obstacle centre, the centre kept inside the floor.
+  RelativePoint separation(
+    const geometry_msgs::msg::Pose2D & robot, const msg::Track & track, double time) const
+  {
+    const auto centre = arena_.clamp(
+      track.x + time * track.vx, track.y + time * track.vy, track.radius);
+    return {robot.x - centre.x, robot.y - centre.y};
+  }
+
+  // Hard check for lead times up to hard_horizon_: the footprint gap must
+  // exceed what an obstacle with bounded acceleration could close, at the
+  // segment ends and at its closest point inside the window.
+  bool violatesReachable(
+    const msg::Track & track, RelativePoint first, RelativePoint last,
+    double start, double end, double minimum, double footprint) const
+  {
+    const double window_end = std::min(1.0, (hard_horizon_ - start) / (end - start));
+    if (window_end < minimum) {
+      return false;
+    }
+    const double closest = closestFraction(first, last, minimum);
+    for (double fraction : {minimum, std::min(closest, window_end), window_end}) {
+      const auto offset = interpolate(first, last, fraction);
+      const double lead = std::max(start + fraction * (end - start), kFirstRiskTime);
+      const double distance = std::hypot(offset.x, offset.y);
+      const double divisor = std::max(distance, 1e-6);
+      const double sigma = std::sqrt(positionVariance(
+        track.covariance, age_ + lead, offset.x / divisor, offset.y / divisor, 0.0));
+      if (distance - footprint <
+        reachableMargin(age_ + lead, sigma, hard_sigma_scale_, max_obstacle_accel_))
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
   FootprintRisk riskAt(
     const msg::Track & track, RelativePoint offset, double lead, double footprint) const
   {
     const double distance = std::hypot(offset.x, offset.y);
     const double divisor = std::max(distance, 1e-6);
     const double sigma = std::sqrt(positionVariance(
-      track.covariance, age_ + lead, offset.x / divisor, offset.y / divisor));
+      track.covariance, age_ + lead, offset.x / divisor, offset.y / divisor,
+      processNoise(track)));
     // Include the lower endpoint of the clipped safety interval.
     return footprintRisk(std::max(lead, kFirstRiskTime + 1e-8),
                          distance - footprint, sigma, uncertainty_scale_);
@@ -312,6 +385,11 @@ private:
   double robot_radius_{0.17};
   double uncertainty_scale_{1.0};
   bool hold_forward_heading_{false};
+  double max_obstacle_accel_{0.0};
+  double hard_horizon_{1.0};
+  double hard_sigma_scale_{1.0};
+  double reverse_penalty_{0.0};
+  ArenaBounds arena_;
   std::vector<MapBox> boxes_;
 };
 }  // namespace crowd_dwb

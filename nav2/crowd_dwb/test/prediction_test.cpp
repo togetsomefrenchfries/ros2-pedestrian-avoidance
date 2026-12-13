@@ -50,5 +50,32 @@ int main()
     std::cerr << "Unexpected predictive trajectory scoring or covariance propagation\n";
     return 1;
   }
+  {
+    // Layered framework helpers.
+    using crowd_dwb::reachableMargin;
+    if (std::abs(reachableMargin(1.0, 0.05, 1.0, 0.4) - 0.25) > 1e-12 ||
+      reachableMargin(0.5, 0.0, 1.0, 0.4) >= reachableMargin(1.0, 0.0, 1.0, 0.4))
+    {
+      std::cerr << "Incorrect reachable margin\n";
+      return 1;
+    }
+    const crowd_dwb::ArenaBounds arena{true, -1.86, 16.86, -3.68, 3.68};
+    const auto inside = arena.clamp(2.0, 1.0, 0.19);
+    const auto beyond = arena.clamp(2.0, -5.0, 0.19);
+    const crowd_dwb::ArenaBounds off{};
+    const auto free = off.clamp(2.0, -5.0, 0.19);
+    if (inside.x != 2.0 || inside.y != 1.0 || std::abs(beyond.y + 3.49) > 1e-12 ||
+      beyond.x != 2.0 || free.y != -5.0)
+    {
+      std::cerr << "Incorrect arena clamp\n";
+      return 1;
+    }
+    const double with_noise = positionVariance(covariance, 2.0, 1.0, 0.0, 0.30);
+    const double without = positionVariance(covariance, 2.0, 1.0, 0.0, 0.0);
+    if (std::abs(with_noise - without - 0.30 * 8.0 / 3.0) > 1e-12) {
+      std::cerr << "Incorrect per-track process noise\n";
+      return 1;
+    }
+  }
   return 0;
 }

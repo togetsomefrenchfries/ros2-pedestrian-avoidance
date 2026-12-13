@@ -16,10 +16,11 @@ inline bool usableTrackAge(double age)
 }
 
 inline double positionVariance(
-  const std::array<double, 16> & covariance, double t, double nx, double ny)
+  const std::array<double, 16> & covariance, double t, double nx, double ny,
+  double white_acceleration = kWhiteAcceleration)
 {
   const double h[] = {nx, ny, t * nx, t * ny};
-  double variance = kWhiteAcceleration * t * t * t / 3.0;
+  double variance = white_acceleration * t * t * t / 3.0;
   for (int row = 0; row < 4; ++row) {
     for (int col = 0; col < 4; ++col) {
       variance += h[row] * covariance[4 * row + col] * h[col];
@@ -87,6 +88,35 @@ inline double alignmentFraction(RelativePoint first, RelativePoint last, Relativ
   }
   return std::clamp(before / (before - after), 0.0, 1.0);
 }
+
+// Worst-case extra displacement of an obstacle over `lead` seconds when its
+// acceleration is bounded by `accel`, on top of the tracked uncertainty
+// sigma (without process noise; the bound replaces it). Used as a hard
+// constraint at short lead times only, where it holds for any motion
+// pattern: reversals, turns and stops included.
+inline double reachableMargin(double lead, double sigma, double sigma_scale, double accel)
+{
+  return 0.5 * accel * lead * lead + sigma_scale * sigma;
+}
+
+// Inner floor rectangle; a forecast centre is kept a radius inside it.
+struct ArenaBounds
+{
+  bool active{false};
+  double min_x{0.0}, max_x{0.0}, min_y{0.0}, max_y{0.0};
+
+  RelativePoint clamp(double x, double y, double radius) const
+  {
+    if (!active) {
+      return {x, y};
+    }
+    const auto limit = [radius](double value, double low, double high) {
+        return low + radius > high - radius ? 0.5 * (low + high) :
+               std::clamp(value, low + radius, high - radius);
+      };
+    return {limit(x, min_x, max_x), limit(y, min_y, max_y)};
+  }
+};
 
 struct FootprintRisk
 {

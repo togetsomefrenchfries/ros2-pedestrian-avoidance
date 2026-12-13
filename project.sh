@@ -5,8 +5,8 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 action=${1:-demo}
 if (( $# )); then shift; fi
 case "$action" in
-    check|test|demo|baseline|crossing|direct) ;;
-    *) echo 'Usage: bash project.sh [check|test|demo|baseline|crossing|direct] [options]' >&2; exit 2 ;;
+    check|test|demo|baseline|crossing|direct|straight) ;;
+    *) echo 'Usage: bash project.sh [check|test|demo|baseline|crossing|direct|straight] [options]' >&2; exit 2 ;;
 esac
 
 # Hide any course overlay or Conda interpreter in this process only.
@@ -64,6 +64,7 @@ case "$action" in
         source nav2/install/local_setup.bash
         exec python3 -m evaluation.direct_view "$@"
         ;;
+    straight) exec bash run_straight.sh "$@" ;;
     demo) exec bash run_aisle.sh --corrected --align --filter-walls --map-boxes --local-goal "$@" ;;
     baseline) exec bash run_aisle.sh "$@" ;;
     crossing) exec bash run_crossing.sh "$@" ;;

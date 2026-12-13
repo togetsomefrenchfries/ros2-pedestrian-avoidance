@@ -140,7 +140,8 @@ def main():
     parser.add_argument('--crossing-case', choices=CROSSING_CASES, default='matched')
     parser.add_argument('--spec', default='', help='Crowd preset name or JSON file (default: 12 obstacles).')
     args = parser.parse_args()
-    paths = routes(args.seed, args.spec) if args.fixture == 'crowd' else []
+    mixed = args.fixture == 'crowd' and args.spec == 'mixed6'
+    paths = routes(args.seed, args.spec) if args.fixture == 'crowd' and not mixed else []
     rclpy.init()
     node = Node('obstacle_motion', parameter_overrides=[Parameter('use_sim_time', value=True)])
     publishers = [node.create_publisher(Float64, topic(index), 10)
@@ -154,9 +155,14 @@ def main():
         for route, publisher in zip(paths, publishers):
             publisher.publish(Float64(data=route.offset(now) - route.offset(0.)))
 
-    node.create_timer(0.1, command)
+    timer = node.create_timer(0.1, command)
     try:
-        rclpy.spin(node)
+        if mixed:
+            node.destroy_timer(timer)
+            from simulation.mixed_motion import run
+            run(node)
+        else:
+            rclpy.spin(node)
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
