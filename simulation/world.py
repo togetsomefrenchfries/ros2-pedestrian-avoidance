@@ -5,7 +5,7 @@ import argparse
 import math
 
 from simulation.scenario import (CROSSING_CASES, CROSSING_GOAL_X, CROSSING_X,
-                                 CROSSING_Y, GOAL_X, routes, topic)
+                                 CROSSING_Y, GOAL_X, load_spec, routes, topic)
 
 
 OBSTACLE_COLORS = (
@@ -98,7 +98,10 @@ def finish_line(world, goal_x):
             element(material, 'diffuse', color)
 
 
-def write_world(target, seed, fixture='crowd', crossing_case='matched'):
+CYLINDER = ('cylinder', {'radius': '0.19', 'length': '0.60'}, 0.60)
+
+
+def write_world(target, seed, fixture='crowd', crossing_case='matched', spec=None):
     root = ET.Element('sdf', version='1.9')
     world = element(root, 'world', name=fixture)
     for filename, classname in [
@@ -145,8 +148,10 @@ def write_world(target, seed, fixture='crowd', crossing_case='matched'):
                         '0 1 0', -2 * CROSSING_Y - 0.04, 0.04, topic(0),
                         'cylinder', {'radius': '0.19', 'length': '0.60'}, OBSTACLE_COLORS[0])
     else:
-        for index, route in enumerate(routes(seed)):
-            shape, dimensions, height = OBSTACLE_SHAPES[index % len(OBSTACLE_SHAPES)]
+        spec = load_spec(spec)
+        for index, route in enumerate(routes(seed, spec)):
+            shape, dimensions, height = (CYLINDER if spec.shape == 'cylinder'
+                                         else OBSTACLE_SHAPES[index % len(OBSTACLE_SHAPES)])
             center_z = 0.02 + height / 2
             initial = route.offset(0.)
             dx, dy = math.sin(route.tilt), math.cos(route.tilt)
@@ -190,5 +195,6 @@ if __name__ == '__main__':
     parser.add_argument('seed', type=int)
     parser.add_argument('--fixture', choices=['crowd', 'crossing'], default='crowd')
     parser.add_argument('--crossing-case', choices=CROSSING_CASES, default='matched')
+    parser.add_argument('--spec', default='', help='Crowd preset name or JSON file.')
     args = parser.parse_args()
-    write_world(args.target, args.seed, args.fixture, args.crossing_case)
+    write_world(args.target, args.seed, args.fixture, args.crossing_case, args.spec)

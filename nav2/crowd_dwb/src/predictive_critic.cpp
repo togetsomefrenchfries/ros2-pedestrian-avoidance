@@ -22,6 +22,8 @@ constexpr double kControlPeriod = 0.10;
 constexpr double kFirstRiskTime = 0.05;
 constexpr double kUncertaintyStopTime = 0.8;
 constexpr double kDirectHeadingLimit = 0.30;
+// Raw cost per m/s below the cruise cap; x110 scale gives 0.5 for 0.045 m/s.
+constexpr double kDirectProgressWeight = 0.10;
 constexpr double kNoEstimate = std::numeric_limits<double>::quiet_NaN();
 
 double timeAt(const dwb_msgs::msg::Trajectory2D & trajectory, std::size_t i)
@@ -254,8 +256,17 @@ public:
     }
     reports_.push_back(report);
     // Prefer the reserved profile among candidates that pass the live checks.
-    return cost + heading_cost + map_cost +
-           (reserved_speed > 0.0 ? std::max(0.0, reserved_speed - trajectory.velocity.x) : 0.0);
+    double speed_cost = reserved_speed > 0.0 ?
+      std::max(0.0, reserved_speed - trajectory.velocity.x) : 0.0;
+    // Direct route only: from rest, the acceleration limit samples at most
+    // 0.045 m/s, which moves too little to change GoalDist. A one-cell
+    // PathDist step then makes standing still the best legal candidate
+    // forever. A small preference for speed breaks that tie. The staging
+    // limit and collision checks above remain hard constraints.
+    if (hold_forward_heading_ && reserved_speed <= 0.0) {
+      speed_cost = kDirectProgressWeight * std::max(0.0, speed_cap - trajectory.velocity.x);
+    }
+    return cost + heading_cost + map_cost + speed_cost;
   }
 
   void debrief(const nav_2d_msgs::msg::Twist2D & command) override

@@ -299,7 +299,8 @@ def main():
     parser = argparse.ArgumentParser(description='Send a path to Nav2 and log sensor evidence.')
     parser.add_argument('--mode', choices=CONTROLLERS, default='predictive')
     parser.add_argument('--route', choices=['aisle', 'direct', 'crossing'], default='aisle')
-    parser.add_argument('--start-at', type=float, help='Scheduled simulation time for an aisle trial.')
+    parser.add_argument('--start-at', type=float,
+                        help='Scheduled simulation time for an aisle or direct trial.')
     parser.add_argument('--filter-walls', action='store_true', help='Exclude mapped walls from aisle tracking.')
     parser.add_argument('--clustering', choices=['adaptive', 'fixed'], default='adaptive')
     parser.add_argument('--retain-stopped', action='store_true',
@@ -308,8 +309,8 @@ def main():
     args = parser.parse_args()
     if args.filter_walls and args.route != 'aisle':
         parser.error('--filter-walls uses the aisle map')
-    if args.start_at is not None and (args.route != 'aisle' or not 0 < args.start_at <= 60):
-        parser.error('--start-at requires aisle and a time in (0, 60] s')
+    if args.start_at is not None and (args.route == 'crossing' or not 0 < args.start_at <= 60):
+        parser.error('--start-at requires aisle or direct and a time in (0, 60] s')
     if args.mode == 'fixed' and args.route == 'direct':
         parser.error('Use crossing or aisle for fixed clearance. Direct uses a separate staged policy.')
     runs = Path(__file__).resolve().parents[1] / 'runs'

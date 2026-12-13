@@ -11,14 +11,14 @@ from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import EqualsSubstitution, LaunchConfiguration
 from launch_ros.actions import Node, SetRemap
 
 
 def generate_launch_description():
     root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root))
-    from simulation.scenario import CROSSING_CASES, CROWD_COUNT, topic
+    from simulation.scenario import CROSSING_CASES, load_spec, topic
 
     turtlebot = Path(get_package_share_directory('turtlebot3_gazebo'))
     gz_launch = Path(get_package_share_directory('ros_gz_sim')) / 'launch' / 'gz_sim.launch.py'
@@ -26,9 +26,12 @@ def generate_launch_description():
     fixture = LaunchConfiguration('fixture')
     crossing_case = LaunchConfiguration('crossing_case')
     imu_odom = IfCondition(LaunchConfiguration('imu_odom'))
+    realistic = IfCondition(EqualsSubstitution(LaunchConfiguration('sensor_profile'), 'realistic'))
+    bridge = turtlebot / 'params' / 'turtlebot3_burger_bridge.yaml'
 
     def contact_bridge(context):
-        count = 1 if fixture.perform(context) == 'crossing' else CROWD_COUNT
+        spec = LaunchConfiguration('crowd_spec').perform(context)
+        count = 1 if fixture.perform(context) == 'crossing' else load_spec(spec).count
         return [Node(package='ros_gz_bridge', executable='parameter_bridge',
                      arguments=[f'{topic(i)}@std_msgs/msg/Float64]gz.msgs.Double'
                                 for i in range(count)]
@@ -40,11 +43,19 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('gui', default_value='true'),
         DeclareLaunchArgument('imu_odom', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument('use_ekf', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument('ekf_model', default_value='fixed', choices=['fixed', 'growing', 'gyro']),
+        DeclareLaunchArgument('sensor_profile', default_value='ideal', choices=['ideal', 'realistic']),
+        DeclareLaunchArgument('sensor_seed', default_value='7'),
+        DeclareLaunchArgument('robot_sdf', default_value=str(
+            turtlebot / 'models' / 'turtlebot3_burger' / 'model.sdf')),
         DeclareLaunchArgument('controller_file', default_value=str(root / 'nav2/controller.yaml')),
         DeclareLaunchArgument('run_dir'),
         DeclareLaunchArgument('seed', default_value='7'),
         DeclareLaunchArgument('fixture', default_value='crowd', choices=['crowd', 'crossing']),
         DeclareLaunchArgument('crossing_case', default_value='matched', choices=list(CROSSING_CASES)),
+        DeclareLaunchArgument('crowd_spec', default_value='',
+                              description='Crowd preset name or JSON file; empty is the 12-obstacle room.'),
         SetEnvironmentVariable('TURTLEBOT3_MODEL', 'burger'),
         AppendEnvironmentVariable('GZ_SIM_RESOURCE_PATH', str(turtlebot / 'models')),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(str(gz_launch)),
@@ -59,13 +70,24 @@ def generate_launch_description():
             launch_arguments={'use_sim_time': 'true'}.items()),
         # Only remap the Burger bridge. Nav2 and the tracker still use /odom
         # and there is a single publisher of odom -> base_footprint on /tf.
+        # Same as turtlebot3_gazebo spawn_turtlebot3.launch.py, but with a
+        # selectable model file for the sensor error profile.
+        Node(package='ros_gz_sim', executable='create', output='screen',
+             arguments=['-name', 'burger', '-file', LaunchConfiguration('robot_sdf'),
+                        '-x', '0.0', '-y', '0.0', '-z', '0.01']),
         GroupAction(actions=[
             SetRemap(src='/odom', dst='/wheel/odom', condition=imu_odom),
             SetRemap(src='/tf', dst='/wheel/tf', condition=imu_odom),
-            IncludeLaunchDescription(PythonLaunchDescriptionSource(
-                str(turtlebot / 'launch' / 'spawn_turtlebot3.launch.py'))),
+            SetRemap(src='/imu', dst='/imu/sim', condition=realistic),
+            Node(package='ros_gz_bridge', executable='parameter_bridge', output='screen',
+                 arguments=['--ros-args', '-p', f'config_file:={bridge}']),
         ]),
-        ExecuteProcess(cmd=['python3', '-m', 'dynamic_avoidance.heading_odom'],
+        ExecuteProcess(cmd=['python3', '-m', 'simulation.imu_device',
+                            '--seed', LaunchConfiguration('sensor_seed')],
+                       cwd=str(root), output='screen', condition=realistic),
+        ExecuteProcess(cmd=['python3', '-m', 'dynamic_avoidance.heading_odom',
+                            '--ros-args', '-p', ['use_ekf:=', LaunchConfiguration('use_ekf')],
+                            '-p', ['ekf_model:=', LaunchConfiguration('ekf_model')]],
                        cwd=str(root), output='screen', condition=imu_odom),
         OpaqueFunction(function=contact_bridge),
         RegisterEventHandler(OnProcessExit(target_action=reset_monitor,
@@ -77,6 +99,7 @@ def generate_launch_description():
              name='lifecycle_manager_controller', output='screen',
              parameters=[LaunchConfiguration('controller_file')]),
         ExecuteProcess(cmd=['python3', '-m', 'simulation.scenario',
-                            '--seed', seed, '--fixture', fixture, '--crossing-case', crossing_case],
+                            '--seed', seed, '--fixture', fixture, '--crossing-case', crossing_case,
+                            '--spec', LaunchConfiguration('crowd_spec')],
                        cwd=str(root), output='screen'),
     ])

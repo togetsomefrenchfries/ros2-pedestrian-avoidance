@@ -108,6 +108,8 @@ with these options because wheel-only heading drift can misregister the map.
 | `--filter-walls` | Exclude a cluster from dynamic tracking only if every point is within 0.10 m of one known wall. The raw scan still goes to the costmap. Objects flush with a wall may be missed by the tracker. |
 | `--map-boxes` | Check each sampled robot center against the two known rotated floor-plan boxes, allowing for the costmap robot radius. Penalize gaps below 0.16 m and reject forward trajectories below 0.04 m. |
 | `--local-goal` | Set DWB prune distance to 0.65 m and forward prune distance to 0.85 m so the local goal tends to stay on the approaching bend. The trajectory and pedestrian prediction horizons remain at 2 s. |
+| `--sensors realistic` | Replace the noiseless Gazebo IMU orientation with a consumer MEMS gyro model ([imu_device.py](simulation/imu_device.py)): 0.1 °/s white noise, a turn-on bias calibrated out at rest between 1 and 6 s, a 0.03 °/s Gauss-Markov bias drift with τ = 300 s, and a 1 % scale error. The published yaw is the integrated gyro. The DiffDrive odometry also assumes 0.0333 m wheels 0.157 m apart while the model has 0.033 m and 0.160 m. All values are in [sensor_profile.py](simulation/sensor_profile.py) and are saved to `sensors.json`. `--sensor-seed` (default `--seed`) fixes the IMU error sequence. LiDAR is unchanged. |
+| `--ekf-model` | With `--ekf` only. `fixed` (default) treats IMU yaw as an absolute measurement with σ 0.1°. `growing` keeps that measurement but lets its variance grow with elapsed time (0.03 °/s bias drift) and total turn (1 % scale error). `gyro` uses IMU yaw only through its increments and carries gyro bias and scale states, so heading uncertainty is never reset. See [pose_ekf.py](dynamic_avoidance/pose_ekf.py). No model adds an absolute position or heading observation. |
 
 The runner uses the Gazebo Harmonic Python transport bindings, PyYAML and ROS
 message_filters. It saves the effective controller YAML, arguments, bag, trial
@@ -265,3 +267,41 @@ python3 evaluation/summarize.py runs/dwb-*/trial.csv
 ```
 
 The staged controller checks the cruise-speed rollout on approach. If it reaches the braking boundary without a reservation, it waits until wheel odometry indicates it has stopped, then tests 0.22, 0.30, 0.38, and 0.45 m/s in order. Each rollout includes acceleration through the active sweep and checks whether there is room to brake beyond it. The robot can keep moving through alignment, and the CSV records the prior landmark’s relative position while its LiDAR track is retained. DWB prefers the selected speed subject to its live LiDAR and trajectory checks. Each scan revalidates the reserved speed and checks other available speeds if it becomes infeasible. The trial CSV records the checks and indicates when DWB reports holding for collision risk. The terminal reports each crossing reservation and the confidence-based progress transitions.
+
+## Replay finished trials without Gazebo
+
+`evaluation/replay.py` rebuilds a finished run from its logs as a self-contained HTML
+page. Open it in any browser. Generating a folder of 25 runs takes about 6 s. Source
+ROS 2 first so the LiDAR returns can be read from the bag. Without ROS the page is
+still written, but without that layer.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source nav2/install/local_setup.bash
+python3 -m evaluation.replay runs/direct-sweep
+python3 -m evaluation.replay runs/aisle-wheel-1gni4dcc --no-scan
+```
+
+A run folder gets `replay.html`. A folder of runs gets one page per finished run (runs
+without `metrics.json` are skipped) and a sortable `replay_index.html` with the
+outcome, time, minimum true clearance and minimum LiDAR return of each run. Under WSL,
+open a page in the Windows browser with
+`explorer.exe "$(wslpath -w runs/direct-sweep/replay_index.html)"`.
+
+The map shows:
+- the Gazebo robot pose (solid) and the `/odom` pose the planner used (dashed);
+- true obstacle poses from `obstacles.csv`. Older runs without that file use the seeded
+  command schedule, which ignores joint lag;
+- LiDAR tracks with 2σ ellipses and +1 s and +2 s forecasts;
+- raw LiDAR returns placed with the believed pose, so heading drift shows up as rotated
+  walls;
+- the reference path and the staging stop line.
+
+The side panel lists true clearance, localization error, speed and command, and planner
+state. The timeline plots true clearance and speed; click or drag it to seek. Keys:
+space plays or pauses, ←/→ moves 1 s, and Shift+←/→ moves 0.1 s. Scroll to zoom and
+drag to pan. **Jump to closest approach** moves to the smallest true clearance.
+Append `#t=51.2` (seconds after the navigation start) or `#closest` to the page URL to
+open at a given moment. Clearance is the centre distance minus the obstacle radius and
+a 0.105 m robot radius. The Burger is not round, so small negative values can occur
+without a contact report.

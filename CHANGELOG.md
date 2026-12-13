@@ -1,0 +1,126 @@
+# Change log
+
+This file is the shared record of what each of us changed and which features were added.
+Keep entries short. Detailed usage belongs in each feature's own documentation: the
+README section, the module docstring (`python3 -m <module> --help`), or a dedicated
+report such as [EKF_COMPARISON.md](EKF_COMPARISON.md). Link to it from the entry.
+
+## How to add an entry
+
+1. Add your entry at the top of **Unreleased**, newest first.
+2. Use this template:
+
+   ```markdown
+   ### YYYY-MM-DD — Short title (author or session)
+   - **What:** one or two sentences on the change or the new feature.
+   - **Files:** `path/one.py` (new), `path/two.py` (changed).
+   - **Usage:** where the instructions live (README section, docstring, report).
+   - **Notes:** behaviour changes, defaults that moved, known limits. Omit if none.
+   ```
+
+3. Say whether a change alters the default behaviour of an existing command.
+   Readers need this before comparing new results with old ones.
+4. When the work is committed, move its entries under a heading with the commit
+   hash, for example `## b118a3d..abc1234`.
+
+## Unreleased
+
+Everything below is uncommitted on top of `b118a3d` (Fix README instructions for
+cloning repository). Default behaviour of existing commands is unchanged unless an
+entry says otherwise.
+
+### 2026-12-13 — Offline trial replay viewer (Claude Code, side session)
+- **What:** Turns any finished run into a self-contained HTML replay with a top-down
+  animated view, so results can be inspected without starting Gazebo. A folder of runs
+  also gets a sortable index page. The view shows the true and believed robot pose,
+  true obstacle poses, LiDAR tracks with 2σ ellipses and +1 s/+2 s forecasts, raw LiDAR
+  returns, the reference path, the staging stop line, planner state, and time series of
+  true clearance and speed. The page can jump to the closest approach.
+- **Files:** `evaluation/replay.py` (new). Writes `<run>/replay.html` and
+  `<folder>/replay_index.html`.
+- **Usage:** README section [Replay finished trials without Gazebo](README.md#replay-finished-trials-without-gazebo)
+  and `python3 -m evaluation.replay --help`.
+- **Notes:** Read-only on run data. Aisle runs have no `obstacles.csv`, so their
+  obstacles are drawn from the seeded command schedule without joint lag (the page
+  says so). Clearance uses the same round-robot approximation as `evaluation.direct`
+  (robot radius 0.105 m), so it can go slightly negative without a contact report.
+
+### 2026-12-13 — Configurable crowd layouts and direct-route sweep (Claude Code, main session)
+- **What:** The crowd room is now described by a `CrowdSpec`: lane count, spacing,
+  speed range, amplitude, tilt and shape. Named presets: `crowd12` (the original
+  12-obstacle room, still the default), and `sparse4-*` / `sparse5-*` (4 or 5
+  cylinders with slow, walking, fast or mixed speeds). A new runner records one
+  straight direct-route trial in any layout. It writes `obstacles.csv`, the true pose
+  of every obstacle, from an independent Gazebo observer, and scores the true minimum
+  clearance. A sweep script runs 6 presets × 2 controllers × 2 seeds, two trials at a
+  time, and tabulates the results.
+- **Files:** `simulation/scenario.py`, `simulation/world.py`,
+  `simulation/environment.launch.py` (new `crowd_spec` launch argument),
+  `dynamic_avoidance/trial.py` (`--start-at` now also allowed for the direct route),
+  `evaluation/direct.py` (new), `evaluation/direct_table.py` (new),
+  `runs/direct-sweep/run_all.sh` (new), `tests/test_crowd_spec.py` (new).
+- **Usage:** Docstrings of `evaluation/direct.py` and `evaluation/direct_table.py`,
+  and the header of `runs/direct-sweep/run_all.sh`. There is no README section yet.
+- **Notes:** The 24-trial sweep finished on 2026-12-13. Results are in
+  `runs/direct-sweep/summary.csv`, and replays in `runs/direct-sweep/replay_index.html`.
+
+### 2026-12-13 — Direct-route progress tie-break in the predictive critic (Claude Code, main session)
+- **What:** On the direct route, when no crossing speed is reserved, the critic adds a
+  small cost for driving below the speed cap. From rest, the acceleration limit lets
+  DWB sample only 0.045 m/s. That is too little to change `GoalDist`, so standing still
+  could win every cycle and the robot never left the start. The staging limit and the
+  collision checks are still hard constraints.
+- **Files:** `nav2/crowd_dwb/src/predictive_critic.cpp` (`kDirectProgressWeight = 0.10`).
+- **Usage:** Rebuild with `bash build_nav2.sh`.
+- **Notes:** **Behaviour change for `StagedPredictive` (direct route) only.** Aisle and
+  crossing controllers are unaffected. Direct-route results from before this change
+  are not comparable.
+
+### 2026-12-13 — Realistic IMU and wheel-calibration error profile; EKF heading models (Claude Code, main session)
+- **What:** `--sensors realistic` replaces Gazebo's noiseless IMU orientation with a
+  consumer MEMS gyro model. The model has white noise, a turn-on bias calibrated out
+  at rest, Gauss–Markov bias drift and a 1 % scale error, and publishes the integrated
+  gyro as yaw. It also adds a small wheel radius and separation calibration error to the
+  DiffDrive odometry. `--ekf-model {fixed,growing,gyro}` selects how the EKF treats IMU
+  yaw: an absolute measurement with σ 0.1°, an absolute measurement whose variance grows
+  with time and turning, or increments only, with gyro bias and scale states. Two new
+  offline tools compare the heading models on recorded data and diagnose localization in
+  finished runs.
+- **Files:** `simulation/imu_device.py` (new), `simulation/sensor_profile.py` (new),
+  `dynamic_avoidance/pose_ekf.py` (new models), `dynamic_avoidance/heading_odom.py`,
+  `evaluation/aisle.py` (`--sensors`, `--sensor-seed`, `--ekf-model`),
+  `simulation/environment.launch.py` (`sensor_profile`, `sensor_seed`, `robot_sdf`,
+  `ekf_model`; the robot is now spawned from a per-run SDF),
+  `evaluation/compare_heading_models.py` (new), `evaluation/localization_report.py` (new),
+  `tests/test_imu_device.py`, `tests/test_compare_heading_models.py` (new).
+- **Usage:** README option table under
+  [Reproduce the 12-obstacle aisle experiment](README.md#reproduce-the-12-obstacle-aisle-experiment),
+  [EKF_COMPARISON.md](EKF_COMPARISON.md) (section on realistic sensors), and the
+  docstrings of the two evaluation tools.
+- **Notes:** The default stays `--sensors ideal` and `--ekf-model fixed`. In the ideal
+  profile the Gazebo IMU yaw is effectively ground truth: measured error σ ≈ 0.004°.
+  IMU-based results from the ideal profile are therefore optimistic. Realistic-profile
+  runs are saved with `sensors.json`, and `/imu/sim` is in the bag.
+
+### 2026-12-13 — Believed vs actual path plot for the three localization modes (Claude Code, main session)
+- **What:** A three-panel figure for wheel-only, IMU-direct and EKF runs. Each panel
+  shows the believed `/odom` path against the Gazebo path, with a shared
+  position-error-over-time plot. A JSON summary is written next to the figure.
+- **Files:** `evaluation/plot_localization.py` (new).
+- **Usage:** `python3 -m evaluation.plot_localization OUT.png WHEEL_RUN IMU_RUN EKF_RUN`.
+- **Notes:** Wheel-only runs on seed 7 are not repeatable trial to trial. The first
+  ~10 s match, including the same ~20° heading error from wheel slip at start-up, and
+  later ROS timing makes the runs diverge.
+
+### Before 2026-12-13 — Wheel + IMU pose EKF (earlier session, uncommitted)
+- **What:** `--ekf` fuses wheel-odometry increments with IMU yaw in a planar
+  `[x, y, yaw]` EKF, as an alternative to the direct heading correction (`--corrected`).
+  The two options are mutually exclusive. A paired offline replay compares the two
+  estimators on identical recorded inputs, with optional injected heading noise.
+- **Files:** `dynamic_avoidance/pose_ekf.py` (new), `dynamic_avoidance/heading_odom.py`,
+  `dynamic_avoidance/wheel_travel.py`, `evaluation/aisle.py`,
+  `simulation/environment.launch.py`, `evaluation/compare_pose.py` (new),
+  `tests/test_pose_ekf.py` (new), `EKF_COMPARISON.md` (new).
+- **Usage:** [EKF_COMPARISON.md](EKF_COMPARISON.md).
+- **Notes:** The map options (`--filter-walls`, `--map-boxes`) accept either `--corrected`
+  or `--ekf`.

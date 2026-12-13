@@ -13,6 +13,7 @@ import yaml
 
 from evaluation.crossing import background, BAG_TOPICS, ROOT
 from evaluation.aisle_metrics import summarize
+from simulation.sensor_profile import PROFILES, describe, write_robot_model
 from simulation.world import write_world
 
 
@@ -71,19 +72,34 @@ def main():
     parser.add_argument('--domain', type=int, default=87)
     parser.add_argument('--start', type=float, default=15.3)
     parser.add_argument('--gui', action='store_true')
-    parser.add_argument('--corrected', action='store_true')
+    estimator = parser.add_mutually_exclusive_group()
+    estimator.add_argument('--corrected', action='store_true', help='Use IMU heading directly.')
+    estimator.add_argument('--ekf', action='store_true', help='Fuse wheel increments and IMU yaw via EKF.')
+    parser.add_argument('--ekf-model', choices=('fixed', 'growing', 'gyro'), default='fixed',
+                        help='EKF heading model: fixed 0.1 deg IMU yaw, growing yaw variance, '
+                             'or gyro increments with bias and scale states.')
     parser.add_argument('--align', action='store_true', help='Add DWB GoalAlign for Predictive.')
     parser.add_argument('--filter-walls', action='store_true', help='Filter map walls in dynamic tracking.')
     parser.add_argument('--map-boxes', action='store_true', help='Check the known static boxes in DWB.')
     parser.add_argument('--local-goal', action='store_true', help='Shorten the DWB path lookahead to 0.85 m.')
+    parser.add_argument('--sensors', choices=PROFILES, default='ideal',
+                        help='realistic: drifting MEMS gyro heading and wheel calibration error.')
+    parser.add_argument('--sensor-seed', type=int, help='IMU error seed (default: --seed).')
     args = parser.parse_args()
-    if (args.filter_walls or args.map_boxes) and not args.corrected:
-        parser.error('Use --corrected with the map options to keep scans registered to the map.')
+    imu_odom = args.corrected or args.ekf
+    if (args.filter_walls or args.map_boxes) and not imu_odom:
+        parser.error('Use --corrected or --ekf with the map options.')
+    if args.ekf_model != 'fixed' and not args.ekf:
+        parser.error('--ekf-model needs --ekf')
     if not 0 < args.start <= 60:
         parser.error('--start must be in (0, 60] s')
     runs = ROOT / 'runs'
     runs.mkdir(exist_ok=True)
-    label = 'imu' if args.corrected else 'wheel'
+    if args.sensor_seed is None:
+        args.sensor_seed = args.seed
+    label = (f'ekf-{args.ekf_model}' if args.ekf_model != 'fixed' else 'ekf') if args.ekf else ('imu' if args.corrected else 'wheel')
+    if args.sensors != 'ideal':
+        label += '-' + args.sensors
     if args.align:
         label += '-align'
     if args.filter_walls:
@@ -102,15 +118,23 @@ def main():
         env[key] = str(folder / key)
     write_world(folder / 'arena.sdf', args.seed, 'crowd')
     configure_controller(folder / 'controller.yaml', args.align, args.map_boxes, args.local_goal)
+    robot = write_robot_model(folder / 'burger.sdf', args.sensors)
+    (folder / 'sensors.json').write_text(json.dumps(describe(args.sensors, args.sensor_seed), indent=2))
     launch = ['ros2', 'launch', str(ROOT / 'simulation/environment.launch.py'),
               f'controller_file:={folder / "controller.yaml"}',
-              f'run_dir:={folder}', f'gui:={str(args.gui).lower()}', f'seed:={args.seed}']
-    if args.corrected:
+              f'run_dir:={folder}', f'gui:={str(args.gui).lower()}', f'seed:={args.seed}',
+              f'robot_sdf:={robot}', f'sensor_profile:={args.sensors}', f'sensor_seed:={args.sensor_seed}']
+    if imu_odom:
         launch.append('imu_odom:=true')
+    if args.ekf:
+        launch.append('use_ekf:=true')
+        launch.append(f'ekf_model:={args.ekf_model}')
     bag = ['ros2', 'bag', 'record', '--use-sim-time', '-s', 'sqlite3',
            '-o', str(folder / 'bag'), '--topics', *BAG_TOPICS, '/imu', '/crowd/dynamics']
-    if args.corrected:
+    if imu_odom:
         bag.append('/wheel/odom')
+    if args.sensors != 'ideal':
+        bag.append('/imu/sim')
     with (folder / 'truth.csv').open('w', buffering=1) as stream:
         observer = record_truth(stream)
         try:

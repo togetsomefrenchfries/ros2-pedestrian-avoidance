@@ -12,6 +12,7 @@ from sensor_msgs.msg import Imu
 from tf2_ros import TransformBroadcaster
 
 from .wheel_travel import WheelTravel
+from .pose_ekf import MODELS
 
 
 def yaw(q):
@@ -21,7 +22,13 @@ def yaw(q):
 class HeadingOdom(Node):
     def __init__(self):
         super().__init__('heading_odom')
-        self.travel = WheelTravel()
+        use_ekf = self.declare_parameter('use_ekf', False).value
+        model = self.declare_parameter('ekf_model', 'fixed').value
+        if model not in MODELS:
+            raise ValueError(f'ekf_model must be one of {sorted(MODELS)}')
+        self.ekf = MODELS[model]() if use_ekf else None
+        self.travel = WheelTravel() if not use_ekf else None
+        self.get_logger().info(f'Wheel + IMU pose EKF ({model})' if use_ekf else 'Direct IMU heading')
         self.last_stamp = -1
         self.publisher = self.create_publisher(Odometry, '/odom', 10)
         self.broadcaster = TransformBroadcaster(self)
@@ -41,7 +48,12 @@ class HeadingOdom(Node):
         pose = msg.pose.pose
         p = pose.position
         h = yaw(q)
-        p.x, p.y = self.travel.update(p.x, p.y, yaw(pose.orientation), h)
+        wheel = (p.x, p.y, yaw(pose.orientation))
+        if self.ekf is None:
+            p.x, p.y = self.travel.update(*wheel, h)
+        else:
+            p.x, p.y, h = self.ekf.update(stamp, wheel, h, imu.orientation_covariance[8])
+            self.ekf.write_covariance(msg.pose.covariance)
         pose.orientation.x = pose.orientation.y = 0.
         pose.orientation.z, pose.orientation.w = math.sin(h/2), math.cos(h/2)
         # Keep the measured wheel twist used by DWB for its dynamic window.
