@@ -24,6 +24,8 @@ for a comparison of the controller configurations.
 | --- | --- |
 | `bash project.sh check` | Check dependencies without installing packages or building |
 | `bash project.sh test` | Build the project and run the Python and C++ tests |
+| `bash project.sh direct --kf` | Open the straight 12-obstacle trial with IMU heading and live Kalman predictions in Gazebo |
+| `bash project.sh direct --no-kf` | Run the same trial with the overlay initially hidden (default) |
 | `bash project.sh demo` | Run the improved 12-obstacle aisle trial headlessly |
 | `bash project.sh baseline --gui` | Run the original predictive aisle configuration |
 | `bash project.sh crossing --with-fixed --case stop` | Compare reactive, fixed and predictive DWB in the stop scenario |
@@ -234,6 +236,19 @@ The earlier screened attempt stalled before the goal after publishing moving tra
 DWB selects local trajectories. The custom critic compares each candidate pose with the track prediction at the matching time. It rejects imminent footprint overlap and penalizes shortfalls from the 0.30 m desired gap, with a term for forecast uncertainty. The 0.30 m value is a soft preference in the predictive critic; near-term inferred footprint overlap is a rejection. The configured forward minimum is zero. Reverse is excluded. The separate Python trajectory sampler and stop-line controller have been retired.
 
 ## Staged direct-route navigation
+
+Run `bash project.sh direct --kf` to see the full 15 m route from above.
+Type `k` and press Enter in the launching terminal to toggle the overlay during
+the run. Tracking and navigation continue in both modes. Green dots show the
+current estimates from `/crowd/tracks`, blue dots show the one-second predictions,
+and pink dots show the two-second predictions. Each ellipse encloses 90% of the
+predicted Gaussian position distribution. Its size describes position uncertainty
+and excludes the physical obstacle radius. Only tracks sent to the planner appear.
+
+This launcher waits for Nav2 to activate. It records the controller configuration,
+logs, planner data and independent Gazebo poses in `runs/direct-imu-*/`.
+On slower WSLg systems, `bash project.sh direct --kf --bond-timeout 15` gives
+the lifecycle manager 15 seconds to receive a heartbeat for this run only.
 
 Use `python3 planner.py --mode predictive --route direct` for staged crossings. The reference runs along increasing odometry x. The ordinary DWB baseline, aisle route, and controlled crossing fixture retain their established navigation behavior.
 
