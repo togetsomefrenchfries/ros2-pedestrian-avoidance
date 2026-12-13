@@ -25,9 +25,39 @@ report such as [EKF_COMPARISON.md](EKF_COMPARISON.md). Link to it from the entry
 
 ## Unreleased
 
-Everything below is uncommitted on top of `b118a3d` (Fix README instructions for
-cloning repository). Default behaviour of existing commands is unchanged unless an
-entry says otherwise.
+Everything below is new since `b118a3d` (Fix README instructions for cloning
+repository). Eric's direct-route launcher is commit `c4fcf69` on GitHub `main`. The
+local work is commit `5d96e75` plus the merge of `c4fcf69` into it, and neither is on
+GitHub yet. Default behaviour of existing commands is unchanged unless an entry says
+otherwise.
+
+### 2026-12-13 — Merge of GitHub `main` (`c4fcf69`) into the local work (Claude Code, side session)
+- **What:** Both sides had added a new `evaluation/direct.py` with different contents.
+  The local batch runner keeps the name `evaluation/direct.py`, because
+  `runs/direct-sweep/run_all.sh` and `evaluation/direct_table.py` depend on it. Eric's
+  interactive Gazebo launcher moved to `evaluation/direct_view.py`, and `project.sh direct`
+  now calls it. `bash project.sh direct --kf` works as before.
+- **Files:** `evaluation/direct_view.py` (renamed from Eric's `evaluation/direct.py`),
+  `project.sh` (one line).
+- **Usage:** Unchanged. See Eric's entry below.
+- **Notes:** Tell anyone who runs `python3 -m evaluation.direct --kf` directly to use
+  `evaluation.direct_view` instead.
+
+### 2026-12-13 — Direct-route Gazebo launcher with live Kalman forecast overlay (userEricD, `c4fcf69`)
+- **What:** `bash project.sh direct` opens the straight 12-obstacle trial in a top-down
+  Gazebo view, with IMU heading. With `--kf`, or by typing `k` and Enter at run time,
+  Gazebo markers show each planner track now (green), at +1 s (blue) and at +2 s (pink),
+  with 90 % position contours. The launcher waits for Nav2 to activate. `--bond-timeout`
+  helps on slow WSLg machines.
+- **Files:** `evaluation/direct_view.py` (new, after the merge rename),
+  `simulation/kf_view.py` (new), `tests/test_kf_view.py` (new), `project.sh`,
+  `README.md`, `nav2/controller.yaml`.
+- **Usage:** README [Staged direct-route navigation](README.md#staged-direct-route-navigation)
+  and the Quick start table.
+- **Notes:** **Behaviour change for every controller:** the local costmap resolution
+  went from 0.05 m to 0.025 m. Runs recorded before this change, including the
+  2026-12-13 direct sweep in `runs/direct-sweep/`, are not directly comparable with
+  later runs.
 
 ### 2026-12-13 — Offline trial replay viewer (Claude Code, side session)
 - **What:** Turns any finished run into a self-contained HTML replay with a top-down
@@ -57,12 +87,17 @@ entry says otherwise.
 - **Files:** `simulation/scenario.py`, `simulation/world.py`,
   `simulation/environment.launch.py` (new `crowd_spec` launch argument),
   `dynamic_avoidance/trial.py` (`--start-at` now also allowed for the direct route),
-  `evaluation/direct.py` (new), `evaluation/direct_table.py` (new),
+  `evaluation/direct.py` (new; `--controller` takes another Nav2 YAML, copied into
+  the run folder), `evaluation/direct_table.py` (new),
   `runs/direct-sweep/run_all.sh` (new), `tests/test_crowd_spec.py` (new).
 - **Usage:** Docstrings of `evaluation/direct.py` and `evaluation/direct_table.py`,
   and the header of `runs/direct-sweep/run_all.sh`. There is no README section yet.
-- **Notes:** The 24-trial sweep finished on 2026-12-13. Results are in
-  `runs/direct-sweep/summary.csv`, and replays in `runs/direct-sweep/replay_index.html`.
+- **Notes:** The 24-trial sweep finished on 2026-12-13, plus one earlier GUI run of
+  `sparse4-slow`, so 25 runs. Results are in `runs/direct-sweep/summary.csv`, and
+  replays in `runs/direct-sweep/replay_index.html`. Predictive reached the goal in
+  4 of 13 runs and reactive in 3 of 12. All 9 predictive collisions happened with the
+  robot stopped: 3 at a staging line too close to a tilted lane, and 6 after stopping
+  inside a lane when the crossing window closed.
 
 ### 2026-12-13 — Direct-route progress tie-break in the predictive critic (Claude Code, main session)
 - **What:** On the direct route, when no crossing speed is reserved, the critic adds a
@@ -92,7 +127,7 @@ entry says otherwise.
   `simulation/environment.launch.py` (`sensor_profile`, `sensor_seed`, `robot_sdf`,
   `ekf_model`; the robot is now spawned from a per-run SDF),
   `evaluation/compare_heading_models.py` (new), `evaluation/localization_report.py` (new),
-  `tests/test_imu_device.py`, `tests/test_compare_heading_models.py` (new).
+  `tests/test_imu_device.py` (new), `tests/test_compare_heading_models.py` (new).
 - **Usage:** README option table under
   [Reproduce the 12-obstacle aisle experiment](README.md#reproduce-the-12-obstacle-aisle-experiment),
   [EKF_COMPARISON.md](EKF_COMPARISON.md) (section on realistic sensors), and the

@@ -5,8 +5,8 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 action=${1:-demo}
 if (( $# )); then shift; fi
 case "$action" in
-    check|test|demo|baseline|crossing) ;;
-    *) echo 'Usage: bash project.sh [check|test|demo|baseline|crossing] [options]' >&2; exit 2 ;;
+    check|test|demo|baseline|crossing|direct) ;;
+    *) echo 'Usage: bash project.sh [check|test|demo|baseline|crossing|direct] [options]' >&2; exit 2 ;;
 esac
 
 # Hide any course overlay or Conda interpreter in this process only.
@@ -59,6 +59,10 @@ case "$action" in
         python3 -c 'from crowd_dwb.msg import TrackArray, TrajectoryCheck'
         python3 -m unittest discover -s tests -q
         ctest --test-dir nav2/build/crowd_dwb --output-on-failure
+        ;;
+    direct)
+        source nav2/install/local_setup.bash
+        exec python3 -m evaluation.direct_view "$@"
         ;;
     demo) exec bash run_aisle.sh --corrected --align --filter-walls --map-boxes --local-goal "$@" ;;
     baseline) exec bash run_aisle.sh "$@" ;;
