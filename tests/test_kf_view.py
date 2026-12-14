@@ -24,6 +24,14 @@ class OverlayTests(unittest.TestCase):
             distances = (offsets * np.linalg.solve(cov[:2, :2], offsets.T).T).sum(axis=1)
             np.testing.assert_allclose(distances, -2 * np.log(.1))
 
+    def test_imm_noise_only_expands_future_contours(self):
+        _, now = position_forecast(self.msg, 0.)
+        _, future = position_forecast(self.msg, 2.)
+        self.msg.process_noise = .30
+        np.testing.assert_allclose(position_forecast(self.msg, 0.)[1], now)
+        self.assertGreater(np.linalg.norm(position_forecast(self.msg, 2.)[1]),
+                           np.linalg.norm(future))
+
     def test_empty_frame_clears_only_our_markers(self):
         shown = geometry(TrackArray(tracks=[self.msg])).marker
         cleared = geometry(TrackArray()).marker

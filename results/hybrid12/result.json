@@ -1,0 +1,15 @@
+{
+  "outcome": "nav2_incomplete",
+  "detail": "code 105: ",
+  "start_sim_s": 12.0,
+  "elapsed_s": 55.271,
+  "clip_end": "finish_line",
+  "finish_sim_s": 67.271,
+  "last_true_xy_m": [
+    15.002931278741784,
+    -0.4262142105698624
+  ],
+  "recorded_contacts": 0,
+  "odom_distance_m": 16.771274328957546,
+  "goal_distance_m": 0.43086744220110107
+}

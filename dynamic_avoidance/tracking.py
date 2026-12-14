@@ -1,4 +1,4 @@
-"""Scan segmentation and constant-velocity Kalman tracks in odom."""
+"""Scan segmentation and CV or IMM tracking in odom."""
 from collections import deque
 from dataclasses import dataclass, field
 import numpy as np
@@ -74,11 +74,10 @@ def transition(dt):
     return np.array([[1, 0, dt, 0], [0, 1, 0, dt], [0, 0, 1, 0], [0, 0, 0, 1]])
 
 
-def process_covariance(dt):
-    # Continuous white acceleration with spectral density 0.10 m²/s³.
+def process_covariance(dt, density=WHITE_ACCELERATION):
     eye = np.eye(2)
-    return WHITE_ACCELERATION * np.block([[dt**3 / 3 * eye, dt**2 / 2 * eye],
-                            [dt**2 / 2 * eye, dt * eye]])
+    return density * np.block([[dt**3 / 3 * eye, dt**2 / 2 * eye],
+                               [dt**2 / 2 * eye, dt * eye]])
 
 
 @dataclass

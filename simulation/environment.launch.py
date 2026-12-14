@@ -52,6 +52,7 @@ def generate_launch_description():
         condition=IfCondition(EqualsSubstitution(LaunchConfiguration('crowd_spec'), 'mixed6')))
     return LaunchDescription([
         DeclareLaunchArgument('gui', default_value='true'),
+        DeclareLaunchArgument('hybrid', default_value='false', choices=['false', 'true']),
         DeclareLaunchArgument('supervisor', default_value='false', choices=['false', 'true'],
                               description='Route Nav2 commands through the layer-3 safety supervisor.'),
         DeclareLaunchArgument('imu_odom', default_value='false', choices=['false', 'true']),
@@ -117,7 +118,8 @@ def generate_launch_description():
              parameters=[LaunchConfiguration('controller_file')],
              remappings=[('cmd_vel', '/cmd_vel_nav')],
              condition=IfCondition(LaunchConfiguration('supervisor'))),
-        ExecuteProcess(cmd=['python3', '-m', 'dynamic_avoidance.supervisor'],
+        ExecuteProcess(cmd=['python3', '-m', 'dynamic_avoidance.supervisor',
+                            '--ros-args', '-p', ['hybrid:=', LaunchConfiguration('hybrid')]],
                        cwd=str(root), output='screen',
                        condition=IfCondition(LaunchConfiguration('supervisor'))),
         Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',

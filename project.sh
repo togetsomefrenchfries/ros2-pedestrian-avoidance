@@ -5,8 +5,8 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 action=${1:-demo}
 if (( $# )); then shift; fi
 case "$action" in
-    check|test|demo|baseline|crossing|direct|straight) ;;
-    *) echo 'Usage: bash project.sh [check|test|demo|baseline|crossing|direct|straight] [options]' >&2; exit 2 ;;
+    check|test|demo|baseline|crossing|direct|straight|replay) ;;
+    *) echo 'Usage: bash project.sh [check|test|demo|baseline|crossing|direct|straight|replay] [options]' >&2; exit 2 ;;
 esac
 
 # Hide any course overlay or Conda interpreter in this process only.
@@ -49,6 +49,8 @@ python3 -c 'import gz.transport13, gz.msgs10.pose_v_pb2, rclpy, message_filters,
 command -v gz >/dev/null || { echo 'Missing Gazebo CLI. Check ros-jazzy-ros-gz-sim.' >&2; exit 1; }
 echo 'ROS 2 Jazzy, Gazebo Harmonic, Nav2 and Python dependencies found.'
 if [[ "$action" == check ]]; then exit 0; fi
+
+if [[ "$action" == replay ]]; then exec python3 -m evaluation.replay "$@"; fi
 
 mkdir -p runs
 # Incremental rebuild keeps C++ changes in sync after git pull.

@@ -15,6 +15,16 @@ int main()
     return 1;
   }
   using crowd_dwb::alignmentFraction;
+  using crowd_dwb::advisorySpeedCost;
+  if (advisorySpeedCost(0.45, 0.45, 1., 0.3) != 0. ||
+    advisorySpeedCost(0.22, 0.45, 1., 0.3) <= 0. ||
+    advisorySpeedCost(0., 0., 0.03, 0.22) != 0. ||
+    !std::isfinite(advisorySpeedCost(0.45, 0.22, 0.03, 0.22)) ||
+    advisorySpeedCost(-0.1, 0., 0.03, 0.22) != 0.)
+  {
+    std::cerr << "Invalid hybrid speed preference\n";
+    return 1;
+  }
   using crowd_dwb::canBrakeBeforeLimit;
   using crowd_dwb::closestFraction;
   using crowd_dwb::interpolate;
@@ -45,7 +55,9 @@ int main()
     canBrakeBeforeLimit(0.03, 0.22, 0.22) || !canBrakeBeforeLimit(-0.03, 0.22, 0.0) ||
     !usableTrackAge(0.2) || usableTrackAge(0.7) || usableTrackAge(-0.1) ||
     clear.reject || clear.cost != 0.0 || !imminent.reject || later.reject || later.cost <= 0.0 ||
-    std::abs(positionVariance(covariance, 1.0, 1., 0.) - (0.05 + 0.1 / 3.0)) > 1e-12)
+    std::abs(positionVariance(covariance, 1.0, 1., 0., 0.30) - 0.15) > 1e-12 ||
+    std::abs(positionVariance(covariance, 1.0, 1., 0., 0.) - 0.05) > 1e-12 ||
+    std::abs(positionVariance(covariance, 1.0, 1., 0.) - (0.05 + 0.10 / 3.0)) > 1e-12)
   {
     std::cerr << "Unexpected predictive trajectory scoring or covariance propagation\n";
     return 1;

@@ -42,13 +42,16 @@ def tune_controller(predictive, align, map_boxes, local_goal):
             6.7, 3.05, .65, .45, .3, 10., -3.1, .55, .50, -.35]
 
 
-def record_truth(stream):
+def record_truth(stream, obstacles=None):
     from gz.msgs10.pose_v_pb2 import Pose_V
     from gz.transport13 import Node
 
     # Independent observer. Nothing from this transport node is published to ROS.
     writer = csv.writer(stream)
     writer.writerow(['sim_s', 'x_m', 'y_m', 'yaw_rad'])
+    obstacle_writer = csv.writer(obstacles) if obstacles is not None else None
+    if obstacle_writer:
+        obstacle_writer.writerow(['sim_s', 'name', 'x_m', 'y_m'])
     last = -1.
 
     def sample(msg):
@@ -57,6 +60,9 @@ def record_truth(stream):
         t = stamp.sec + 1e-9 * stamp.nsec
         if t < last + .04:
             return
+        if obstacle_writer:
+            obstacle_writer.writerows((t, p.name, p.position.x, p.position.y)
+                                       for p in msg.pose if p.name.startswith('crowd_obstacle_'))
         for pose in msg.pose:
             if pose.name in ('burger', 'turtlebot3_burger'):
                 q = pose.orientation

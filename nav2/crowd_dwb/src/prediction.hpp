@@ -38,6 +38,15 @@ inline bool canBrakeBeforeLimit(double distance, double speed, double requested)
          forward * control_period + forward * forward / (2.0 * deceleration) <= distance;
 }
 
+inline double advisorySpeedCost(
+  double requested, double reserved, double limit_distance, double progress_speed)
+{
+  const double target = reserved > 0.0 ? reserved : 0.22;
+  const bool room = canBrakeBeforeLimit(limit_distance, progress_speed, target);
+  // Reverse is costed separately, so a stopped reference does not penalize it twice.
+  return std::abs(std::max(0.0, requested) - (room ? target : 0.0));
+}
+
 struct RelativePoint
 {
   double x;

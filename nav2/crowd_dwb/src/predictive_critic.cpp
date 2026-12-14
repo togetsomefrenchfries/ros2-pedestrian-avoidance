@@ -82,6 +82,7 @@ public:
     // Layered framework (all off by default, so existing controllers keep
     // their behaviour): a bounded-acceleration hard check at short lead
     // times, forecasts clipped to the floor, and a cost on reversing.
+    advisory_ = node->declare_parameter<bool>(prefix + "advisory_staging", false);
     max_obstacle_accel_ = node->declare_parameter<double>(prefix + "max_obstacle_accel", 0.0);
     hard_horizon_ = node->declare_parameter<double>(prefix + "hard_horizon", 1.0);
     hard_sigma_scale_ = node->declare_parameter<double>(prefix + "hard_sigma_scale", 1.0);
@@ -175,17 +176,13 @@ public:
       heading_cost = heading_error(trajectory.poses.back().theta);
     }
     if (!batch_) {
-      // Direct route: at speed the acceleration limit leaves no zero-speed
-      // sample, so rejecting every moving candidate makes DWB fail and the
-      // controller stop dead, possibly inside a sweep it was escaping. While
-      // the track stream is briefly stale, forbid speeding up instead.
-      const double allowed = hold_forward_heading_ ? std::abs(linear_speed_) + 1e-6 : 1e-6;
+      const double allowed = hold_forward_heading_ && !advisory_ ? std::abs(linear_speed_) + 1e-6 : 1e-6;
       if (std::abs(trajectory.velocity.x) > allowed) {
         throw dwb_core::IllegalTrajectoryException(name_, "no fresh track stream");
       }
       return heading_cost + map_cost;
     }
-    if (batch_->staging_limit_active &&
+    if (!advisory_ && batch_->staging_limit_active &&
       !canBrakeBeforeLimit(batch_->staging_limit_x - progress_x_, progress_speed_,
                          trajectory.velocity.x * std::max(0.0, heading_.x)))
     {
@@ -200,7 +197,7 @@ public:
     const double reserved_speed = batch_->crossing_speed_mps;
     const double speed_cap = reserved_speed > 0.0 ? reserved_speed : 0.22;
     // Permit the next deceleration step if a scan lowers the cap while moving.
-    if (trajectory.velocity.x > std::max(speed_cap, linear_speed_ - 0.045) + 1e-6) {
+    if (!advisory_ && trajectory.velocity.x > std::max(speed_cap, linear_speed_ - 0.045) + 1e-6) {
       throw dwb_core::IllegalTrajectoryException(name_, "exceeds crossing speed cap");
     }
 
@@ -282,12 +279,14 @@ public:
     // Prefer the reserved profile among candidates that pass the live checks.
     double speed_cost = reserved_speed > 0.0 ?
       std::max(0.0, reserved_speed - trajectory.velocity.x) : 0.0;
-    // Direct route only: from rest, the acceleration limit samples at most
-    // 0.045 m/s, which moves too little to change GoalDist. A one-cell
-    // PathDist step then makes standing still the best legal candidate
-    // forever. A small preference for speed breaks that tie. The staging
-    // limit and collision checks above remain hard constraints.
-    if (hold_forward_heading_ && reserved_speed <= 0.0) {
+    if (advisory_) {
+      // In hybrid mode, a staged speed or waiting point shapes the cost only.
+      // The live collision and reachable-set checks above still veto motion.
+      const double limit_distance = batch_->staging_limit_active ?
+        batch_->staging_limit_x - progress_x_ : std::numeric_limits<double>::infinity();
+      speed_cost = advisorySpeedCost(trajectory.velocity.x, reserved_speed,
+                                     limit_distance, progress_speed_);
+    } else if (hold_forward_heading_ && reserved_speed <= 0.0) {
       speed_cost = kDirectProgressWeight * std::max(0.0, speed_cap - trajectory.velocity.x);
     }
     speed_cost += reverse_penalty_ * std::max(0.0, -trajectory.velocity.x);
@@ -384,6 +383,7 @@ private:
   double linear_speed_{0.0};
   double robot_radius_{0.17};
   double uncertainty_scale_{1.0};
+  bool advisory_{false};
   bool hold_forward_heading_{false};
   double max_obstacle_accel_{0.0};
   double hard_horizon_{1.0};

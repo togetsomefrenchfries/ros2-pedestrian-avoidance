@@ -25,8 +25,10 @@ import numpy as np
 
 ROBOT_RADIUS_M = 0.17           # matches the costmap's robot_radius
 MAX_SPEED = 0.22
+HYBRID_SPEED = 0.45  # Same forward limit as StagedPredictive on the direct route.
 REVERSE_SPEED = -0.22
 TURN_RATE = 0.9
+DIRECT_HEADING_LIMIT = 0.30   # same heading envelope as the direct DWB critic
 LINEAR_ACCEL = 0.45
 ANGULAR_ACCEL = 4.0
 STEP_S = 0.1
@@ -35,6 +37,7 @@ TRIGGER_HORIZON_S = 1.5
 TRIGGER_GAP_M = 0.0
 RELEASE_GAP_M = 0.06
 PREFERENCE_M = 0.03             # an escape must beat the planner by this much
+REVERSE_PREFERENCE_M = 0.08     # extra advantage required over a clear stop or forward escape
 SIGMA_SCALE = 0.5               # forecast spread taken off each gap
 HOLD_S = 0.6
 TRACK_TIMEOUT_S = 0.65
@@ -85,12 +88,10 @@ def forecast_centres(obstacle, times, arena=ARENA):
 def forecast_sigma(obstacle, times):
     """Largest-axis position standard deviation of the forecast at each time."""
     cov = obstacle.covariance
-    sigmas = []
-    for t in times:
-        matrix = np.array([[1, 0, t, 0], [0, 1, 0, t]])
-        position = matrix @ cov @ matrix.T + np.eye(2) * obstacle.process_noise * t**3 / 3
-        sigmas.append(math.sqrt(max(np.linalg.eigvalsh(position)[-1], 0.)))
-    return np.array(sigmas)
+    t = np.asarray(times)[:, None, None]
+    position = cov[:2, :2] + t * (cov[2:, :2] + cov[:2, 2:]) + t**2 * cov[2:, 2:]
+    variance = np.linalg.eigvalsh(position)[:, -1] + obstacle.process_noise * np.asarray(times)**3 / 3
+    return np.sqrt(np.maximum(variance, 0.))
 
 
 def gaps(poses, obstacles, age=0., arena=ARENA):
@@ -116,7 +117,21 @@ class Decision:
     time_to_contact: float  # first time the planner's gap goes negative, or inf
 
 
-def decide(state, planner_command, obstacles, age=0., holding=None):
+def escape_command(name, theta, hybrid=True):
+    """Limit the turn over the same two seconds used to score the escape."""
+    speed, turn = ESCAPES[name]
+    if not hybrid:
+        return speed, turn
+    if speed > 0.:
+        speed = HYBRID_SPEED
+    if turn == 0.:
+        return speed, turn
+    low = (-DIRECT_HEADING_LIMIT - theta) / HORIZON_S
+    high = (DIRECT_HEADING_LIMIT - theta) / HORIZON_S
+    return speed, max(-TURN_RATE, min(TURN_RATE, max(low, min(high, turn))))
+
+
+def decide(state, planner_command, obstacles, age=0., holding=None, *, hybrid=False):
     """Pick the command to send. state = (x, y, theta, v, w) in odom.
 
     holding: the escape currently held, if any; it is kept unless the
@@ -136,14 +151,22 @@ def decide(state, planner_command, obstacles, age=0., holding=None):
     if holding is not None and planner_near >= RELEASE_GAP_M:
         return Decision('planner', planner_command, planner_all, planner_all, ttc)
     best, best_gap = 'planner', planner_all
-    for name, command in ESCAPES.items():
-        gap = float(gaps(rollout(x, y, theta, v, w, *command), obstacles, age).min())
+    for name in ESCAPES:
+        command = escape_command(name, theta, hybrid)
+        poses = rollout(x, y, theta, v, w, *command)
+        if hybrid and gaps(poses, []).min() < 0.:
+            continue  # Never select a wall strike as a way out.
+        gap = float(gaps(poses, obstacles, age).min())
         margin = 0. if name == holding else PREFERENCE_M
+        # Stop and forward candidates come first. Keep full emergency backing
+        # authority if all of those still predict contact.
+        if hybrid and command[0] < 0 and best_gap >= 0 and not best.startswith('reverse'):
+            margin += REVERSE_PREFERENCE_M
         if gap > best_gap + margin:
             best, best_gap = name, gap
     if best == 'planner':
         return Decision('planner', planner_command, planner_all, planner_all, ttc)
-    return Decision(best, ESCAPES[best], planner_all, best_gap, ttc)
+    return Decision(best, escape_command(best, theta, hybrid), planner_all, best_gap, ttc)
 
 
 def main():
@@ -161,6 +184,7 @@ def main():
         def __init__(self):
             super().__init__('safety_supervisor',
                              parameter_overrides=[Parameter('use_sim_time', value=True)])
+            self.hybrid = self.declare_parameter('hybrid', False).value
             self.odom = self.tracks = self.planner = None
             self.planner_stamp = None
             self.holding, self.hold_until = None, -math.inf
@@ -197,15 +221,22 @@ def main():
             stamp = self.get_clock().now().to_msg()
             fresh_planner = self.planner_stamp is not None and now - self.planner_stamp <= COMMAND_TIMEOUT_S
             planner = self.planner if fresh_planner else (0., 0.)
-            if self.odom is None or self.tracks is None:
+            if self.hybrid and self.planner_stamp is None:
+                return
+            if not self.hybrid and (self.odom is None or self.tracks is None):
                 if fresh_planner:
                     self.publish(planner, stamp)
+                return
+            if self.hybrid and (not fresh_planner or self.odom is None or self.tracks is None):
+                self.holding = None
+                self.publish((0., 0.), stamp)
                 return
             age = now - Time.from_msg(self.tracks.header.stamp).nanoseconds * 1e-9
             if not 0. <= age <= TRACK_TIMEOUT_S:
                 self.holding = None
-                self.publish(planner, stamp)
-                self.status.publish(String(data='pass: stale tracks'))
+                self.publish((0., 0.) if self.hybrid else planner, stamp)
+                label = 'stop' if self.hybrid else 'pass'
+                self.status.publish(String(data=f'{label}: stale tracks'))
                 return
             pose, twist = self.odom.pose.pose, self.odom.twist.twist
             q = pose.orientation
@@ -213,10 +244,13 @@ def main():
             state = (pose.position.x, pose.position.y, theta, twist.linear.x, twist.angular.z)
             obstacles = [Obstacle(t.x, t.y, t.vx, t.vy, t.radius, np.array(t.covariance).reshape(4, 4),
                                   t.process_noise or 0.10) for t in self.tracks.tracks]
-            decision = decide(state, planner, obstacles, age, self.holding)
+            decision = decide(state, planner, obstacles, age, self.holding, hybrid=self.hybrid)
             if decision.action == 'planner' and self.holding is not None and now < self.hold_until:
-                decision = Decision(self.holding, ESCAPES[self.holding], decision.planner_gap,
-                                    decision.chosen_gap, decision.time_to_contact)
+                held = escape_command(self.holding, theta, self.hybrid)
+                gap = float(gaps(rollout(*state, *held), obstacles, age).min())
+                if not self.hybrid or gap >= min(0., decision.planner_gap):
+                    decision = Decision(self.holding, held, decision.planner_gap,
+                                        gap, decision.time_to_contact)
             if decision.action == 'planner':
                 if self.holding is not None:
                     self.get_logger().info(f'Released {self.holding}; planner gap {decision.planner_gap:.2f} m')

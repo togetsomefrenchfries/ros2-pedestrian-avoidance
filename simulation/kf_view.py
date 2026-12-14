@@ -12,7 +12,7 @@ from gz.transport13 import Node as Transport
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 
-from dynamic_avoidance.tracking import process_covariance, transition
+from dynamic_avoidance.tracking import WHITE_ACCELERATION, process_covariance, transition
 
 # 90% contour of a two-dimensional Gaussian (chi-squared, two degrees of freedom).
 RADIUS_90 = math.sqrt(-2 * math.log(.1))
@@ -27,7 +27,8 @@ def position_forecast(track, lead):
     covariance = np.asarray(track.covariance).reshape(4, 4)
     matrix = transition(lead)
     predicted = matrix @ state
-    uncertainty = matrix @ covariance @ matrix.T + process_covariance(lead)
+    density = track.process_noise if track.process_noise > 0. else WHITE_ACCELERATION
+    uncertainty = matrix @ covariance @ matrix.T + process_covariance(lead, density)
     values, axes = np.linalg.eigh(uncertainty[:2, :2])
     radii = RADIUS_90 * np.sqrt(values.clip(min=0.))
     return predicted[:2], (axes @ (radii[:, None] * CIRCLE)).T

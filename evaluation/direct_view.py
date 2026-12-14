@@ -63,13 +63,27 @@ def run(args):
     (folder / 'settings.yaml').write_text(yaml.safe_dump(dict(vars(args), imu_odom=True)))
     launch = ['ros2', 'launch', str(ROOT / 'simulation/environment.launch.py'),
               f'run_dir:={folder}', 'gui:=false', f'seed:={args.seed}', 'fixture:=crowd',
-              'imu_odom:=true', f'controller_file:={controller}']
-    planner = [sys.executable, 'planner.py', '--mode', 'predictive', '--route', 'direct',
-               '--output', str(folder / 'trial')]
-    gui = ['gz', 'sim', '-g', '--gui-config', str(camera_config(folder))]
+              'imu_odom:=true', f'controller_file:={controller}',
+              f'supervisor:={str(args.hybrid).lower()}', f'hybrid:={str(args.hybrid).lower()}']
+    planner = [sys.executable, 'planner.py', '--mode', 'hybrid' if args.hybrid else 'predictive', '--route', 'direct',
+               '--tracker', args.tracker, '--output', str(folder / 'trial')]
+    if args.start_at is not None:
+        planner.extend(['--start-at', str(args.start_at)])
     with (folder / 'truth.csv').open('w', buffering=1) as stream, ExitStack() as stack:
-        observer = record_truth(stream)
-        view = stack.enter_context(background(gui, env, folder / 'gui.log'))
+        obstacles = stack.enter_context((folder / 'obstacle_truth.csv').open('w', newline='')) if args.record else None
+        observer = record_truth(stream, obstacles)
+        stack.callback(observer.unsubscribe, '/world/crowd/dynamic_pose/info')
+        if args.record:
+            bag = ['ros2', 'bag', 'record', '--use-sim-time', '-s', 'sqlite3',
+                   '-o', str(folder / 'bag'), '--topics', '/scan', '/clock', '/odom',
+                   '/cmd_vel', '/tf', '/tf_static', '/crowd/tracks', '/crowd/dynamics']
+            if args.hybrid:
+                bag.extend(['/cmd_vel_nav', '/crowd/supervisor'])
+            stack.enter_context(background(bag, env, folder / 'bag.log'))
+        view = None
+        if not args.headless:
+            gui = ['gz', 'sim', '-g', '--gui-config', str(camera_config(folder))]
+            view = stack.enter_context(background(gui, env, folder / 'gui.log'))
         world = stack.enter_context(background(launch, env, folder / 'environment.log'))
         wait_for_controller(world, folder / 'environment.log')
         overlay = stack.enter_context(ExitStack())
@@ -80,11 +94,12 @@ def run(args):
             return overlay.enter_context(background(
                 [sys.executable, '-m', 'simulation.kf_view'], env, folder / 'overlay.log'))
 
-        markers = show_kf() if args.kf else None
+        markers = show_kf() if args.kf and view else None
         plan = stack.enter_context(background(planner, env, folder / 'planner.log'))
-        print('Direct route. Type k then Enter here to toggle KF markers.', flush=True)
-        keyboard = True
-        while plan.poll() is None and world.poll() is None and view.poll() is None:
+        keyboard = view is not None
+        if keyboard:
+            print('Direct route. Type k then Enter here to toggle KF markers.', flush=True)
+        while plan.poll() is None and world.poll() is None and (view is None or view.poll() is None):
             if markers is not None and markers.poll() is not None:
                 print('KF viewer stopped. See overlay.log', flush=True)
                 overlay.close()
@@ -107,12 +122,24 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', type=int, default=7)
+    parser.add_argument('--headless', action='store_true', help='Run Gazebo without the GUI.')
+    parser.add_argument('--hybrid', action='store_true',
+                        help='Use staged speed advice, layered DWB and the safety supervisor.')
+    parser.add_argument('--start-at', type=float, help='Scheduled start in simulation seconds.')
+    parser.add_argument('--record', action='store_true',
+                        help='Record obstacle truth and a ROS bag for offline replay.')
+    parser.add_argument('--tracker', choices=['imm', 'cv'], default='imm',
+                        help='LiDAR motion estimator, independent of the marker display.')
     parser.add_argument('--domain', type=int, default=93)
     parser.add_argument('--kf', action=argparse.BooleanOptionalAction, default=False,
                         help='Show KF predictions and 90%% covariance contours at startup.')
     parser.add_argument('--bond-timeout', type=float,
                         help='Override the Nav2 heartbeat timeout for this run, in seconds.')
     args = parser.parse_args()
+    if args.hybrid and args.tracker != "imm":
+        parser.error("--hybrid requires --tracker imm")
+    if args.start_at is not None and not 0 < args.start_at <= 60:
+        parser.error('--start-at must be in (0, 60] seconds')
     if args.bond_timeout is not None and not 0 < args.bond_timeout < float('inf'):
         parser.error('--bond-timeout must be positive and finite')
     return run(args)

@@ -165,6 +165,9 @@ def build(run, with_scan=True):
     t_begin = max(truth[0, 0], start - 3.)
     t_end = min(truth[-1, 0], (tt[-1] if len(tt) else truth[-1, 0]) + 2.)
     times = np.arange(t_begin, t_end + 1e-9, STEP)
+    if metrics.get('clip_end') == 'finish_line' and t_end - times[-1] > 1e-6:
+        # Keep the actual crossing sample even when it falls between replay ticks.
+        times = np.append(times, t_end)
 
     def interp(col):
         return np.interp(times, truth[:, 0], truth[:, col])
@@ -254,7 +257,8 @@ def build(run, with_scan=True):
                   cmd='command_speed_mps', lidar='nearest_lidar_return_m_from_base',
                   state='state', stage='crossing_stage', conf='stage_confidence',
                   reason='staging_reason', active='active_track_id', limit='staging_limit_x_m',
-                  goal='goal_distance_m', moving='moving_tracks')
+                  goal='goal_distance_m', moving='moving_tracks', supervisor='supervisor',
+                  suggested='crossing_speed_mps')
     believed = []
     for i in idx:
         if i < 0:
@@ -264,7 +268,7 @@ def build(run, with_scan=True):
         entry = {}
         for key, column in fields.items():
             value = r.get(column, '')
-            entry[key] = value if key in ('state', 'stage', 'reason', 'active') else r3(num(value))
+            entry[key] = value if key in ('state', 'stage', 'reason', 'active', 'supervisor') else r3(num(value))
         believed.append(entry)
 
     # Tracks: rows grouped by scan time; frame uses the latest scan at or before it.
@@ -278,6 +282,8 @@ def build(run, with_scan=True):
             group = tracks_by_scan.setdefault(scan_t, {})
             track = group.setdefault(r['track_id'], dict(id=r['track_id'], moving=int(r['moving']),
                                                          seen=int(r.get('observed_in_scan') or 0), f=[]))
+            if lead == 0 and num(r.get('p_stationary')) is not None:
+                track['modes'] = [r3(num(r.get(k))) for k in ('p_stationary', 'p_uniform', 'p_maneuver')]
             sxx, sxy, syy = (float(r[k]) for k in ('variance_x_m2', 'covariance_xy_m2', 'variance_y_m2'))
             track['f'].append([lead, r3(float(r['x_m'])), r3(float(r['y_m'])), r3(float(r['vx_mps'])),
                                r3(float(r['vy_mps'])), round(sxx, 5), round(sxy, 5), round(syy, 5)])
@@ -301,10 +307,11 @@ def build(run, with_scan=True):
     scenario = settings.get('crowd') or settings.get('scenario') or fixture
     # mixed6 motion is deterministic; its runs differ by start offset, not seed.
     variant = f"start {settings['start']:g} s" if scenario == 'mixed6' and 'start' in settings else f'seed {seed}'
-    label = ' · '.join(str(v) for v in (scenario, planner.get('mode'), f'route {route}', variant) if v)
+    label = ' · '.join(str(v) for v in (scenario, planner.get('mode'), planner.get('tracker', '').upper(),
+                                         f'route {route}', variant) if v)
     return dict(
         run=run.name, label=label, fixture=fixture, route=route, start=round(start, 3),
-        step=STEP, t0=round(float(times[0]), 3), n=len(times),
+        step=STEP, t0=round(float(times[0]), 3), n=len(times), end=round(float(times[-1]), 3),
         metrics={k: v for k, v in metrics.items() if not isinstance(v, (dict, list)) or k == 'last_true_xy_m'},
         statics=statics, sweeps=sweeps, reference=reference_points(route, start_pose),
         goal=[CROSSING_GOAL_X if route == 'crossing' else GOAL_X, 0.],
@@ -321,7 +328,7 @@ def write_page(run, data):
     payload = json.dumps(data, separators=(',', ':')).replace('</', '<\\/')
     page = page.replace('__DATA__', payload)
     target = Path(run) / 'replay.html'
-    target.write_text(page)
+    target.write_text(page, encoding='utf-8')
     return target
 
 
@@ -340,7 +347,7 @@ def write_index(folder, entries):
         rows.append('<tr>' + ''.join(f'<td>{c}</td>' for c in cells) + '</tr>')
     page = INDEX.replace('__ROWS__', '\n'.join(rows)).replace('__TITLE__', html.escape(folder.name))
     target = folder / 'replay_index.html'
-    target.write_text(page)
+    target.write_text(page, encoding='utf-8')
     return target
 
 
@@ -348,6 +355,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('paths', type=Path, nargs='+', help='run directories or folders of runs')
     parser.add_argument('--no-scan', action='store_true', help='leave out raw LiDAR returns')
+    parser.add_argument('--goal-only', action='store_true',
+                        help='Export only completed goal runs without recorded contact.')
     args = parser.parse_args()
     for path in args.paths:
         # In a folder, only finished runs (metrics.json or trial/result.json is written last).
@@ -361,6 +370,12 @@ def main():
             raise SystemExit(f'{path}: no run with truth.csv and trial/trial.csv')
         entries = []
         for run in runs:
+            if args.goal_only:
+                log = run / 'environment.log'
+                if (load_metrics(run).get('outcome') != 'goal' or (run / 'collision.txt').exists()
+                        or (log.exists() and 'Contact with crowd_obstacle_' in log.read_text(errors='replace'))):
+                    print(f'skip {run.name}: no contact-free goal')
+                    continue
             try:
                 data = build(run, not args.no_scan)
             except Exception as error:  # keep going through a batch
@@ -453,8 +468,9 @@ label.toggle { display: inline-flex; gap: 4px; align-items: center; color: var(-
     <label class="toggle"><input type="checkbox" id="showBelieved" checked> Believed pose</label>
     <label class="toggle"><input type="checkbox" id="showTrail" checked> Trails</label>
     <button id="fit">Fit view</button>
-    <button id="worst" title="Jump to the smallest true clearance">Jump to closest approach</button>
+    <button id="worst" title="Jump to the smallest estimated clearance">Jump to closest approach</button>
   </div>
+  <div id="milestones" class="bar" hidden></div>
   <div class="layout">
     <div class="card">
       <canvas id="map"></canvas>
@@ -487,17 +503,51 @@ const scans = D.scans.map(s => {
 const scanTimes = scans.map(s => s.t);
 const m = D.metrics;
 const fmt = (v, d = 2, unit = '') => v === null || v === undefined || Number.isNaN(v) ? '—' : `${(+v).toFixed(d)}${unit}`;
-const simTime = i => T0 + i * DT;
+const simTime = i => i === N - 1 ? D.end : T0 + i * DT;
 const elapsed = i => simTime(i) - D.start;
 
 $('title').textContent = `Replay · ${D.label}`;
 $('subtitle').textContent = `${D.run}  ·  outcome ${m.outcome ?? '?'}` +
   (m.elapsed_s !== undefined ? ` after ${(+m.elapsed_s).toFixed(1)} s` : '') +
-  (m.min_clearance_m !== undefined ? `  ·  min true clearance ${(m.min_clearance_m * 100).toFixed(1)} cm` : '') +
+  (m.min_clearance_m !== undefined ? `  ·  min estimated clearance ${(m.min_clearance_m * 100).toFixed(1)} cm` : '') +
   `  ·  navigation starts at sim ${D.start.toFixed(1)} s`;
 $('notes').textContent = `Obstacles: ${D.obstacleSource}. LiDAR: ${D.scans.length ? D.scans.length + ' scans' : D.scanNote}. ` +
   `Clearance = centre distance − obstacle radius − robot radius ${D.robotRadius} m. ` +
   `Keys: space play/pause, ←/→ 1 s, shift+←/→ 0.1 s. Scroll to zoom, drag to pan.`;
+
+// For finish-line excerpts, mark the first longitudinal clearance of each obstacle.
+const passes = [];
+if (m.clip_end === 'finish_line') {
+  const bar = $('milestones');
+  bar.hidden = false;
+  const counter = document.createElement('strong');
+  counter.id = 'passed';
+  bar.appendChild(counter);
+  bar.append('跳转到通过时刻');
+  function jumpButton(label, i) {
+    const button = document.createElement('button');
+    button.textContent = label;
+    button.title = elapsed(i).toFixed(1) + ' s';
+    button.onclick = () => { setPlaying(false); $('follow').checked = false; fit(); seek(i); };
+    bar.appendChild(button);
+    return button;
+  }
+  for (const o of D.obstacles) {
+    for (let i = 0; i < N; ++i) {
+      const x = o.xy[2*i];
+      if (elapsed(i) >= 0 && x != null && D.truth[3*i] - D.robotRadius > x + o.r) {
+        passes.push({i, button: jumpButton(o.name.split('_').pop().padStart(2, '0'), i)});
+        break;
+      }
+    }
+  }
+  jumpButton('终点线', N - 1);
+  $('map').style.height = '47vh';
+  $('subtitle').textContent = '越线用时 ' + elapsed(N-1).toFixed(3) + ' s　｜　横向位置 ' +
+    D.truth[3*N-2].toFixed(2) + ' m　｜　Gazebo 碰撞记录 ' + m.recorded_contacts +
+    '　｜　Nav2 原始判定 ' + m.outcome + '　｜　最小估计间隙 ' +
+    (100*m.min_clearance_m).toFixed(1) + ' cm（参考圆）';
+}
 
 // ---------- view transform ----------
 const map = $('map'), mctx = map.getContext('2d');
@@ -653,6 +703,10 @@ function draw() {
   robot(ctx, D.truth[3 * frame], D.truth[3 * frame + 1], D.truth[3 * frame + 2], css('--truth'), false);
   drawTimeline(); side();
   slider.value = frame;
+  if ($('passed')) {
+    $('passed').textContent = '已通过 ' + passes.filter(p => p.i <= frame).length + ' / ' + D.obstacles.length;
+    for (const p of passes) p.button.style.borderColor = frame >= p.i ? 'var(--track)' : '';
+  }
   $('clock').textContent = `t = ${elapsed(frame).toFixed(1)} s   (sim ${t.toFixed(1)} s)`;
 }
 
@@ -668,14 +722,15 @@ const finite = a => a.filter(v => v !== null && Number.isFinite(v));
 const cMax = Math.min(3, Math.max(0.5, ...finite(series.clearance)));
 const cMin = Math.min(0, ...finite(series.clearance));
 const vMax = Math.max(0.25, ...finite(series.v), ...finite(series.cmd));
+const vMin = Math.min(0, ...finite(series.v), ...finite(series.cmd));
 function tx(i) { return PAD.l + i / (N - 1) * (tl.clientWidth - PAD.l - PAD.r); }
 function drawTimeline() {
   const ctx = tctx, w = tl.clientWidth, h = tl.clientHeight;
   ctx.fillStyle = css('--surface-1'); ctx.fillRect(0, 0, w, h);
   const half = (h - PAD.t - PAD.b - 16) / 2;
   const panels = [
-    {top: PAD.t, lo: cMin, hi: cMax, title: 'True clearance (m)', lines: [['clearance', '--obstacle', []]], zero: true},
-    {top: PAD.t + half + 16, lo: 0, hi: vMax, title: 'Speed (m/s): actual — / command ┄', lines: [['v', '--truth', []], ['cmd', '--believed', [4, 3]]]},
+    {top: PAD.t, lo: cMin, hi: cMax, title: 'Estimated clearance (m)', lines: [['clearance', '--obstacle', []]], zero: true},
+    {top: PAD.t + half + 16, lo: vMin, hi: vMax, title: 'Speed (m/s): actual — / command ┄', lines: [['v', '--truth', []], ['cmd', '--believed', [4, 3]]]},
   ];
   ctx.font = '11px system-ui';
   for (const p of panels) {
@@ -710,10 +765,12 @@ function drawTimeline() {
 // ---------- side panel ----------
 function side() {
   const b = D.believed[frame] || {}, c = D.clearance[frame], k = D.nearest[frame];
+  const active = (D.tracks[D.trackFrames[frame]] || []).find(tr => tr.id === b.active);
+  const probs = active?.modes?.map(p => (100*p).toFixed(0) + '%');
   const tx_ = D.truth[3 * frame], ty_ = D.truth[3 * frame + 1];
   const locErr = b.x !== null && b.x !== undefined ? Math.hypot(b.x - tx_, b.y - ty_) : null;
   $('side').innerHTML = `
-    <h2>True clearance to nearest obstacle</h2>
+    <h2>Estimated clearance to nearest obstacle</h2>
     <div class="big ${c !== null && c < 0.05 ? 'warn' : ''}">${c === null ? '—' : (c * 100).toFixed(1) + ' cm'}</div>
     <div style="color:var(--text-secondary)">${k !== null && k !== undefined ? D.obstacles[k].name.replace('crowd_obstacle_', 'obstacle #') : ''}</div>
     <h2>Robot</h2>
@@ -731,6 +788,9 @@ function side() {
       <dt>Moving tracks</dt><dd>${b.moving ?? '—'}</dd>
       <dt>Crossing stage</dt><dd>${b.stage || '—'}${b.conf !== null && b.conf !== undefined && b.stage ? ' (' + (b.conf * 100).toFixed(0) + '%)' : ''}</dd>
       <dt>Active track</dt><dd>${b.active || '—'}</dd>
+      ${b.supervisor ? '<dt>Supervisor</dt><dd>' + b.supervisor.split(':')[0].replace(/</g, '&lt;') + '</dd>' : ''}
+      ${b.suggested != null ? '<dt>Staging speed</dt><dd>' + fmt(b.suggested) + ' m/s</dd>' : ''}
+      ${probs ? '<dt>Still / uniform / maneuver</dt><dd>' + probs.join(' / ') + '</dd>' : ''}
       <dt>Stop line x</dt><dd>${b.limit !== null && b.limit !== undefined && b.limit < 30 ? fmt(b.limit) + ' m' : '—'}</dd>
     </dl>
     <div style="margin-top:6px;color:var(--text-secondary);word-break:break-word">${b.reason ? 'Reason: ' + b.reason.replace(/</g, '&lt;') : ''}</div>`;
@@ -812,7 +872,7 @@ a { color: #1f6fc9; }
 <h1>Trial replays · __TITLE__</h1>
 <p style="color:#888">Click a run to open its replay. Click a header to sort.</p>
 <table id="t"><thead><tr><th>Run</th><th>Crowd</th><th>Mode</th><th>Seed</th><th>Outcome</th>
-<th>Time (s)</th><th>Min true clearance (cm)</th><th>Min LiDAR (cm)</th></tr></thead>
+<th>Time (s)</th><th>Min estimated clearance (cm)</th><th>Min LiDAR (cm)</th></tr></thead>
 <tbody>
 __ROWS__
 </tbody></table></main>

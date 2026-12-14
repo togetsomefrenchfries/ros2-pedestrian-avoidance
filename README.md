@@ -24,6 +24,8 @@ for a comparison of the controller configurations.
 | --- | --- |
 | `bash project.sh check` | Check dependencies without installing packages or building |
 | `bash project.sh test` | Build the project and run the Python and C++ tests |
+| `bash project.sh direct --hybrid --kf --record --seed 7 --start-at 12 --bond-timeout 15` | Run the [12-obstacle hybrid experiment](results/hybrid12/) with IMM, staged speed suggestions, DWB and emergency supervision |
+| `bash project.sh replay runs/RUN_NAME` | Generate a standalone HTML replay from a recorded run |
 | `bash project.sh direct --kf` | Open the straight 12-obstacle trial with IMU heading and live Kalman predictions in Gazebo |
 | `bash project.sh direct --no-kf` | Run the same trial with the overlay initially hidden (default) |
 | `bash project.sh demo` | Run the improved 12-obstacle aisle trial headlessly |

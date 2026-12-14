@@ -1,5 +1,6 @@
 """Publish LiDAR tracks, start Nav2 FollowPath, and record trial evidence."""
 import argparse
+from collections import deque
 import csv
 import json
 import math
@@ -34,7 +35,7 @@ from .staging import CrossingStages, Stage
 from .tracking import Tracker, on_arena_wall, segment_scan
 
 CONTROLLERS = {'reactive': 'Reactive', 'fixed': 'FixedPredictive', 'predictive': 'Predictive',
-               'layered': 'Layered'}
+               'hybrid': 'Hybrid', 'layered': 'Layered'}
 
 
 def yaw(q):
@@ -42,7 +43,7 @@ def yaw(q):
 
 
 class Trial(Node):
-    def __init__(self, mode, route, output, clustering, retain_stopped=False):
+    def __init__(self, mode, route, output, clustering, retain_stopped=False, tracker='cv'):
         super().__init__('crowd_trial', parameter_overrides=[Parameter('use_sim_time', value=True)])
         self.mode, self.route = mode, route
         self.output = output
@@ -51,16 +52,21 @@ class Trial(Node):
         self.filter_walls = False
         self.time_limit = 40. if route == 'crossing' else 170.
         self.adaptive_clustering = clustering == 'adaptive'
-        # Layered: IMM tracks on circle-fit centres (layer 1); paused movers
-        # stay in the critic as 'stationary' tracks.
-        self.tracker = Tracker(model='imm' if mode == 'layered' else 'cv')
-        self.staging = CrossingStages() if mode == 'predictive' and route == 'direct' else None
+        if mode == 'layered':
+            tracker = 'imm'
+        self.tracker = Tracker(model=tracker)
+        self.get_logger().info(f'LiDAR tracker: {tracker.upper()}')
+        self.staging = CrossingStages() if mode in ('predictive', 'hybrid') and route == 'direct' else None
         self.retain_stopped = retain_stopped or self.staging is not None or mode == 'layered'
-        self.supervisor = ''
         self.stage = Stage()
+        self.supervisor = ''
+        if mode in ('hybrid', 'layered'):
+            self.create_subscription(String, '/crowd/supervisor', self.receive_supervisor, 5)
         self.buffer = Buffer(cache_time=Duration(seconds=4), node=self)
         self.listener = TransformListener(self.buffer, self)
-        self.odom = self.pending_scan = self.command = self.last_clock = None
+        self.odom = self.command = self.last_clock = None
+        self.pending_scans = deque(maxlen=3 if self.staging else 1)
+        self.tf_retries = self.scan_count = 0
         self.goal_handle = self.started = self.last_position = self.last_row = None
         self.outcome = None
         self.last_dynamics_hold = None
@@ -76,11 +82,14 @@ class Trial(Node):
             (TrajectoryCheck, '/crowd/dynamics', self.receive_dynamics, 5),
             (Clock, '/clock', self.receive_clock, qos_profile_sensor_data),
             (String, RESET_TOPIC, self.receive_collision, 10),
-            (String, '/crowd/supervisor', self.receive_supervisor, 10),
         ]:
             self.create_subscription(type_, topic, callback, qos)
 
         self.file = (output / 'trial.csv').open('w', newline='', buffering=1)
+        self.timing_file = (output / 'scan_timing.csv').open('w', newline='', buffering=1)
+        self.timing_csv = csv.writer(self.timing_file)
+        self.timing_csv.writerow(['scan_s', 'received_sim_s', 'processed_sim_s', 'received_count',
+                                  'tf_retries', 'queue_wall_ms', 'compute_publish_wall_ms'])
         self.track_file = (output / 'tracks.csv').open('w', newline='', buffering=1)
         self.dynamics_file = (output / 'dynamics.csv').open('w', newline='', buffering=1)
         self.dynamics_csv = csv.writer(self.dynamics_file)
@@ -100,7 +109,7 @@ class Trial(Node):
                            'active_track_id', 'next_track_id', 'staging_gap_m',
                            'staging_limit_x_m', 'staging_reason', 'goal_distance_m',
                            'crossing_speed_mps', 'crossing_speed_checks',
-                           'previous_track_id', 'previous_dx_m', 'previous_dy_m',
+                           'previous_track_id', 'previous_dx_m', 'previous_dy_m', 'dwb_speed_cap_mps',
                            'supervisor'])
         self.track_csv.writerow(['scan_s', 'track_id', 'moving', 'lead_s', 'x_m', 'y_m',
                                  'vx_mps', 'vy_mps', 'variance_x_m2', 'covariance_xy_m2',
@@ -108,12 +117,19 @@ class Trial(Node):
                                  'variance_vx_m2', 'covariance_vxvy_m2', 'variance_vy_m2',
                                  'process_noise', 'p_stationary', 'p_uniform', 'p_maneuver'])
         self.create_timer(0.1, self.tick)
+        if self.staging:
+            # Retry a pending transform without waiting a full control cycle.
+            self.create_timer(0.025, self.process_scan)
 
     def receive_scan(self, message):
-        self.pending_scan = message
+        self.scan_count += 1
+        self.pending_scans.append((message, self.get_clock().now().nanoseconds * 1e-9, monotonic()))
 
     def receive_odom(self, message):
         self.odom = message
+
+    def receive_supervisor(self, message):
+        self.supervisor = message.data
 
     def receive_command(self, message):
         self.command = message.twist
@@ -137,9 +153,6 @@ class Trial(Node):
         if self.last_clock is not None and stamp < self.last_clock - 500_000_000:
             self.finish('environment_reset')
         self.last_clock = stamp
-
-    def receive_supervisor(self, message):
-        self.supervisor = message.data
 
     def receive_collision(self, message):
         self.finish('collision', message.data)
@@ -167,25 +180,36 @@ class Trial(Node):
             self.goal_handle.cancel_goal_async()
 
     def process_scan(self):
-        scan = self.pending_scan
-        if scan is None:
+        if not self.pending_scans or self.outcome is not None:
             return
-        stamp = Time.from_msg(scan.header.stamp)
-        try:
-            transform = self.buffer.lookup_transform('odom', scan.header.frame_id, stamp).transform
-            robot = (self.buffer.lookup_transform('odom', 'base_footprint', stamp).transform
-                     if self.staging is not None else None)
-        except TransformException:
+        now = self.get_clock().now().nanoseconds
+        # Use the newest transformable scan. A newer scan waiting for TF must
+        # not overwrite an older one whose exact-time transform just arrived.
+        for index in range(len(self.pending_scans) - 1, -1, -1):
+            scan, received_sim, received_wall = self.pending_scans[index]
+            stamp = Time.from_msg(scan.header.stamp)
+            if stamp.nanoseconds > now:
+                continue
+            try:
+                transform = self.buffer.lookup_transform('odom', scan.header.frame_id, stamp).transform
+                robot = (self.buffer.lookup_transform('odom', 'base_footprint', stamp).transform
+                         if self.staging is not None else None)
+            except TransformException:
+                self.tf_retries += 1
+                continue
+            for _ in range(index + 1):
+                self.pending_scans.popleft()
+            break
+        else:
             return
-        self.pending_scan = None
+        started_wall = monotonic()
+        sensor = np.array([transform.translation.x, transform.translation.y])
         groups = segment_scan(scan.ranges, scan.angle_min, scan.angle_increment,
-                              scan.range_min, scan.range_max,
-                              np.array([transform.translation.x, transform.translation.y]),
+                              scan.range_min, scan.range_max, sensor,
                               yaw(transform.rotation), adaptive=self.adaptive_clustering)
         observations = groups
         if self.filter_walls:
             observations = [group for group in groups if not on_arena_wall(group)]
-        sensor = np.array([transform.translation.x, transform.translation.y])
         if self.tracker.update(observations, stamp.nanoseconds * 1e-9, sensor) is None:
             return
         self.raw = np.concatenate(groups) if groups else np.empty((0, 2))
@@ -195,14 +219,6 @@ class Trial(Node):
         for track in self.tracker.tracks:
             if track.hits < 3:
                 continue
-            modes = getattr(track, 'mode_probability', (math.nan,) * 3)
-            for lead in (0., 0.5, 1., 1.5, 2., 3., 4.):
-                state, cov = track.forecast(lead)
-                self.track_csv.writerow([self.tracker.stamp, track.identifier, int(track.moving),
-                                         lead, *state, cov[0, 0], cov[0, 1], cov[1, 1],
-                                         track.last_seen, int(track.last_seen == self.tracker.stamp),
-                                         cov[2, 2], cov[2, 3], cov[3, 3],
-                                         track.process_noise, *modes])
             if track.include_in_prediction(self.retain_stopped):
                 item = TrackMsg()
                 item.id = track.identifier
@@ -210,9 +226,9 @@ class Trial(Node):
                 item.radius = float(track.radius)
                 item.seconds_since_seen = self.tracker.stamp - track.last_seen
                 item.covariance = track.covariance.ravel().tolist()
-                item.process_noise = float(track.process_noise)
+                item.process_noise = track.process_noise
                 if hasattr(track, 'mode_probability'):
-                    item.mode_probability = [float(p) for p in track.mode_probability]
+                    item.mode_probability = track.mode_probability.tolist()
                 batch.tracks.append(item)
         if self.staging is not None and self.odom is not None:
             previous_speed = self.stage.crossing_speed_mps
@@ -224,7 +240,7 @@ class Trial(Node):
             if self.stage.limit_x is not None:
                 batch.staging_limit_active = True
                 batch.staging_limit_x = self.stage.limit_x
-            batch.crossing_speed_mps = self.stage.crossing_speed_mps or 0.0
+            batch.crossing_speed_mps = self.stage.crossing_speed_mps or self.stage.dwb_speed_cap_mps or 0.0
             if self.stage.crossing_speed_mps and self.stage.crossing_speed_mps != previous_speed:
                 self.get_logger().info(
                     f'Crossing track {self.stage.active_id} at up to '
@@ -237,6 +253,21 @@ class Trial(Node):
                                f'{self.stage.confidence:.1%} confidence')
                 self.get_logger().info(message)
         self.tracks.publish(batch)
+        self.timing_csv.writerow([self.tracker.stamp, received_sim, now * 1e-9, self.scan_count,
+                                  self.tf_retries, (started_wall - received_wall) * 1000.,
+                                  (monotonic() - started_wall) * 1000.])
+        self.tf_retries = 0
+        for track in self.tracker.tracks:
+            if track.hits < 3:
+                continue
+            modes = getattr(track, 'mode_probability', (math.nan,) * 3)
+            for lead in (0., 0.5, 1., 1.5, 2., 3., 4.):
+                state, cov = track.forecast(lead)
+                self.track_csv.writerow([self.tracker.stamp, track.identifier, int(track.moving),
+                                         lead, *state, cov[0, 0], cov[0, 1], cov[1, 1],
+                                         track.last_seen, int(track.last_seen == self.tracker.stamp),
+                                         cov[2, 2], cov[2, 3], cov[3, 3],
+                                         track.process_noise, *modes])
 
     def goal_response(self, future):
         handle = future.result()
@@ -280,7 +311,7 @@ class Trial(Node):
             self.started = now
             path = reference_path(position, self.route, stamp.to_msg())
             self.route_pub.publish(path)
-            controller = 'StagedPredictive' if self.staging is not None else CONTROLLERS[self.mode]
+            controller = 'StagedPredictive' if self.mode == 'predictive' and self.staging else CONTROLLERS[self.mode]
             progress = 'patient_progress_checker' if self.mode == 'layered' else 'progress_checker'
             goal = FollowPath.Goal(path=path, controller_id=controller,
                                    goal_checker_id='goal_checker', progress_checker_id=progress)
@@ -307,6 +338,7 @@ class Trial(Node):
                          math.hypot(self.goal_x - position[0], position[1]),
                          self.stage.crossing_speed_mps, self.stage.speed_checks,
                          self.stage.previous_id, self.stage.previous_dx_m, self.stage.previous_dy_m,
+                         None if self.mode == 'hybrid' else (self.stage.crossing_speed_mps or self.stage.dwb_speed_cap_mps),
                          self.supervisor]
         self.csv.writerow(self.last_row)
         if elapsed >= self.time_limit:
@@ -317,14 +349,21 @@ def main():
     parser = argparse.ArgumentParser(description='Send a path to Nav2 and log sensor evidence.')
     parser.add_argument('--mode', choices=CONTROLLERS, default='predictive')
     parser.add_argument('--route', choices=['aisle', 'direct', 'straight', 'crossing'], default='aisle')
-    parser.add_argument('--start-at', type=float,
-                        help='Scheduled simulation time for an aisle or direct trial.')
+    parser.add_argument('--tracker', choices=['cv', 'imm'],
+                        help='Use IMM by default for predictive direct trials and CV elsewhere.')
+    parser.add_argument('--start-at', type=float, help='Scheduled simulation time for an aisle or direct trial.')
     parser.add_argument('--filter-walls', action='store_true', help='Exclude mapped walls from aisle tracking.')
     parser.add_argument('--clustering', choices=['adaptive', 'fixed'], default='adaptive')
     parser.add_argument('--retain-stopped', action='store_true',
                         help='Keep previously moving tracks in the critic during stops.')
     parser.add_argument('--output', type=Path, help='Use an existing experiment output path under runs.')
     args = parser.parse_args()
+    if args.mode == 'layered':
+        args.tracker = 'imm'
+    if args.tracker is None:
+        args.tracker = 'imm' if args.mode in ('predictive', 'hybrid') and args.route == 'direct' else 'cv'
+    if args.mode == 'hybrid' and (args.route != 'direct' or args.tracker != 'imm'):
+        parser.error('hybrid requires the direct route and IMM')
     if args.filter_walls and args.route not in ('aisle', 'straight'):
         parser.error('--filter-walls uses the aisle map')
     if args.start_at is not None and (args.route == 'crossing' or not 0 < args.start_at <= 60):
@@ -341,13 +380,13 @@ def main():
             parser.error('--output must be a subdirectory of the project runs folder')
         output.mkdir(parents=True, exist_ok=False)
     (output / 'settings.txt').write_text(
-        f'mode={args.mode}\nroute={args.route}\nclustering={args.clustering}\n'
+        f'mode={args.mode}\nroute={args.route}\nclustering={args.clustering}\ntracker={args.tracker}\n'
         f'filter_walls={args.filter_walls}\nstart_at={args.start_at}\n'
-        f'retain_stopped={args.retain_stopped or (args.mode == "predictive" and args.route == "direct")}\n',
+        f'retain_stopped={args.retain_stopped or args.mode == "layered" or (args.mode in ("predictive", "hybrid") and args.route == "direct")}\n',
         encoding='utf-8')
     print(f'Planner output: {output}', flush=True)
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-    trial = Trial(args.mode, args.route, output, args.clustering, args.retain_stopped)
+    trial = Trial(args.mode, args.route, output, args.clustering, args.retain_stopped, args.tracker)
     trial.filter_walls = args.filter_walls
     if args.start_at is not None:
         trial.start_at = args.start_at
@@ -365,6 +404,7 @@ def main():
         while rclpy.ok() and trial.goal_handle is not None and monotonic() < grace:
             rclpy.spin_once(trial, timeout_sec=0.05)
         trial.file.close()
+        trial.timing_file.close()
         trial.dynamics_file.close()
         trial.track_file.close()
         trial.destroy_node()
