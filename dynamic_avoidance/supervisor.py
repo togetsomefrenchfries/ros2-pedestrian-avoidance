@@ -23,6 +23,8 @@ import math
 
 import numpy as np
 
+from .tracking import WHITE_ACCELERATION
+
 ROBOT_RADIUS_M = 0.17           # matches the costmap's robot_radius
 MAX_SPEED = 0.22
 HYBRID_SPEED = 0.45  # Same forward limit as StagedPredictive on the direct route.
@@ -63,7 +65,7 @@ class Obstacle:
     vy: float
     radius: float
     covariance: np.ndarray      # 4x4 for [x, y, vx, vy]
-    process_noise: float = 0.10
+    process_noise: float = WHITE_ACCELERATION
 
 
 def rollout(x, y, theta, v, w, target_v, target_w, horizon=HORIZON_S):
@@ -243,7 +245,8 @@ def main():
             theta = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y**2 + q.z**2))
             state = (pose.position.x, pose.position.y, theta, twist.linear.x, twist.angular.z)
             obstacles = [Obstacle(t.x, t.y, t.vx, t.vy, t.radius, np.array(t.covariance).reshape(4, 4),
-                                  t.process_noise or 0.10) for t in self.tracks.tracks]
+                                  t.process_noise if t.process_noise > 0. else WHITE_ACCELERATION)
+                         for t in self.tracks.tracks]
             decision = decide(state, planner, obstacles, age, self.holding, hybrid=self.hybrid)
             if decision.action == 'planner' and self.holding is not None and now < self.hold_until:
                 held = escape_command(self.holding, theta, self.hybrid)

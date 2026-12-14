@@ -17,7 +17,7 @@ MOTION_CLEAR_SCANS = 4
 MOTION_DIRECTION_AGREEMENT = 0.75
 SWEEP_HISTORY_S = 3.0
 POSITION_NOISE_VARIANCE = 0.04**2
-WHITE_ACCELERATION = 0.10  # m²/s³, constant-velocity tracks
+WHITE_ACCELERATION = 0.02  # m²/s³, constant-velocity tracks
 # 99% chi-square gate for a two-dimensional position innovation.
 ASSOCIATION_GATE_D2 = 9.210340371976184
 

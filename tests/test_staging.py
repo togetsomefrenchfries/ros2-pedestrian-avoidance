@@ -104,11 +104,11 @@ class CrossingStageTests(unittest.TestCase):
             self.assertIn('predicted footprint overlap', crossing.speed_checks)
 
     def test_process_noise_matches_predictive_critic(self):
-        # The shared CV fallback on main is 0.10. IMM supplies its own density.
-        self.assertAlmostEqual(process_covariance(2.)[0, 0], 0.10 * 8 / 3)
-        self.assertAlmostEqual(process_covariance(2.)[3, 3], 0.10 * 2)
-        self.assertAlmostEqual(process_covariance(2., 0.02)[0, 0], 0.02 * 8 / 3)
-        self.assertAlmostEqual(process_covariance(2., 0.02)[3, 3], 0.02 * 2)
+        # Explicit IMM densities must override the CV fallback.
+        self.assertAlmostEqual(process_covariance(2.)[0, 0], 0.02 * 8 / 3)
+        self.assertAlmostEqual(process_covariance(2.)[3, 3], 0.02 * 2)
+        self.assertAlmostEqual(process_covariance(2., 0.10)[0, 0], 0.10 * 8 / 3)
+        self.assertAlmostEqual(process_covariance(2., 0.10)[3, 3], 0.10 * 2)
 
     def test_near_uncertainty_blocks_far_uncertainty_only_scores(self):
         track = obstacle(1, 0.50, 0.)

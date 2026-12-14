@@ -7,7 +7,7 @@
 
 namespace crowd_dwb
 {
-constexpr double kWhiteAcceleration = 0.10;
+constexpr double kWhiteAcceleration = 0.02;
 constexpr double kTrackTimeout = 0.65;
 
 inline bool usableTrackAge(double age)

@@ -57,7 +57,7 @@ int main()
     clear.reject || clear.cost != 0.0 || !imminent.reject || later.reject || later.cost <= 0.0 ||
     std::abs(positionVariance(covariance, 1.0, 1., 0., 0.30) - 0.15) > 1e-12 ||
     std::abs(positionVariance(covariance, 1.0, 1., 0., 0.) - 0.05) > 1e-12 ||
-    std::abs(positionVariance(covariance, 1.0, 1., 0.) - (0.05 + 0.10 / 3.0)) > 1e-12)
+    std::abs(positionVariance(covariance, 1.0, 1., 0.) - (0.05 + 0.02 / 3.0)) > 1e-12)
   {
     std::cerr << "Unexpected predictive trajectory scoring or covariance propagation\n";
     return 1;
